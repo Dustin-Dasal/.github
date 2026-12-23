@@ -1,0 +1,112 @@
+# Reusable Dependabot sweep. Call from a repository workflow:
+#
+#   jobs:
+#     sweep:
+#       uses: Dustin-Dasal/.github/.github/workflows/dependabot-sweep-reusable.yml@main
+#       with:
+#         tier: A
+#         required_checks: "CI"
+#       permissions:
+#         contents: write
+#         pull-requests: write
+#         security-events: read
+#         issues: write
+#
+# Tier A merges only non-major updates that fix open Dependabot alerts.
+# Tier B also allows non-major minor and patch updates. Semver-major updates
+# are never merged. The job stays inside the America/Chicago window unless
+# dry_run is true.
+
+name: Dependabot sweep
+
+on:
+  workflow_call:
+    inputs:
+      tier:
+        description: A for security-only non-major updates, B for security plus minor and patch.
+        type: string
+        required: true
+      required_checks:
+        description: Comma-separated check names that must all be SUCCESS on the PR head SHA.
+        type: string
+        required: true
+      deploy_dispatch:
+        description: Optional workflow filename to dispatch on main after a successful merge.
+        type: string
+        required: false
+        default: ""
+      max_merges:
+        description: Maximum pull requests merged in one sweep run.
+        type: number
+        required: false
+        default: 1
+      dry_run:
+        description: Log the pull requests that would merge without merging them.
+        type: boolean
+        required: false
+        default: false
+      block_major_version_bump_to:
+        description: Optional comma-separated package or version guard, such as 2. or seedlabtools:2.
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      security-events: read
+      issues: write
+    outputs:
+      merged_count: ${{ steps.sweep.outputs.merged_count }}
+    steps:
+      - name: Check out sweep scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Dustin-Dasal/.github
+          ref: ${{ github.job_workflow_sha }}
+          path: .dependabot-sweep
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Sweep eligible Dependabot pull requests
+        id: sweep
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TIER: ${{ inputs.tier }}
+          REQUIRED_CHECKS: ${{ inputs.required_checks }}
+          DEPLOY_DISPATCH: ${{ inputs.deploy_dispatch }}
+          MAX_MERGES: ${{ inputs.max_merges }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          BLOCK_MAJOR_VERSION_BUMP_TO: ${{ inputs.block_major_version_bump_to }}
+          TZ: America/Chicago
+        run: |
+          set -euo pipefail
+          python3 .dependabot-sweep/scripts/dependabot_sweep.py
+
+  deploy:
+    needs: sweep
+    if: ${{ inputs.deploy_dispatch != '' && inputs.dry_run == false && needs.sweep.outputs.merged_count != '0' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Dispatch deploy workflow on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_DISPATCH: ${{ inputs.deploy_dispatch }}
+        run: |
+          set -euo pipefail
+          gh workflow run "${DEPLOY_DISPATCH}" --repo "${GITHUB_REPOSITORY}" --ref main
