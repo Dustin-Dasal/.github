@@ -15,18 +15,42 @@ from typing import Any, Callable, Iterable, Sequence
 from zoneinfo import ZoneInfo
 
 CT = ZoneInfo("America/Chicago")
-DEPENDABOT_LOGINS = frozenset({"dependabot[bot]", "app/dependabot", "dependabot"})
+DEPENDABOT_PR_AUTHOR = "dependabot[bot]"
+TRUSTED_COMMIT_LOGINS = frozenset({"dependabot[bot]", "web-flow"})
 MAJOR_LABEL = "dependabot-major"
 WINDOW_START_HOUR = 6
 WINDOW_END_HOUR = 23
 WINDOW_START_MINUTE = 20
 WINDOW_END_MINUTE = 50
+TIER_A_ONLY_REPOS = frozenset(
+    {
+        "dustin-dasal/axiaos",
+        "dustin-dasal/thewatchbill",
+    }
+)
+BLOCKING_CHECK_CONCLUSIONS = frozenset(
+    {
+        "FAILURE",
+        "FAILED",
+        "ERROR",
+        "ERRORED",
+        "TIMED_OUT",
+        "CANCELLED",
+        "ACTION_REQUIRED",
+        "PENDING",
+        "STARTUP_FAILURE",
+        "STALE",
+    }
+)
 
 BLOCKED_PATH_MARKERS = (
     ".github/workflows/",
     "migrations/",
     "drizzle/",
     "prisma/",
+    "archive/",
+    "checker/",
+    ".do/",
 )
 BLOCKED_PATH_SUBSTRINGS = (
     "auth",
@@ -42,16 +66,17 @@ BLOCKED_PATH_SUBSTRINGS = (
     "secret",
 )
 
+VERSION_TOKEN = r"v?\d+(?:\.\d+)*(?:[A-Za-z0-9.+_-]*)"
 FROM_TO_RE = re.compile(
     r"(?:bumps?|updates?)\s+"
     r"(?:\[(?P<pkg_link>[^\]]+)\]\([^)]+\)|"
     r"`(?P<pkg_tick>[^`]+)`|"
     r"(?P<pkg_bare>[A-Za-z0-9_@./-]+))"
-    r"\s+from\s+`?(?P<frm>[^\s`]+)`?\s+to\s+`?(?P<to>[^\s`.,;]+)`?",
+    rf"\s+from\s+`?(?P<frm>{VERSION_TOKEN})`?\s+to\s+`?(?P<to>{VERSION_TOKEN})`?",
     re.IGNORECASE,
 )
 TITLE_BUMP_RE = re.compile(
-    r"bump\s+(?P<pkg>.+?)\s+from\s+(?P<frm>\S+)\s+to\s+(?P<to>\S+)",
+    rf"bump\s+(?P<pkg>.+?)\s+from\s+(?P<frm>{VERSION_TOKEN})\s+to\s+(?P<to>{VERSION_TOKEN})",
     re.IGNORECASE,
 )
 METADATA_NAME_RE = re.compile(
@@ -63,7 +88,7 @@ METADATA_TYPE_RE = re.compile(
     re.IGNORECASE,
 )
 TABLE_ROW_RE = re.compile(
-    r"^\|\s*`?(?P<pkg>[^|`]+?)`?\s*\|\s*`?(?P<frm>[^|`]+?)`?\s*\|\s*`?(?P<to>[^|`]+?)`?\s*\|",
+    rf"^\|\s*`?(?P<pkg>[^|`]+?)`?\s*\|\s*`?(?P<frm>{VERSION_TOKEN})`?\s*\|\s*`?(?P<to>{VERSION_TOKEN})`?\s*\|",
     re.MULTILINE,
 )
 VERSION_RE = re.compile(
@@ -87,6 +112,9 @@ class CheckResult:
     conclusion: str
     completed: bool
     source: str
+    completed_at: str = ""
+    started_at: str = ""
+    check_id: int = 0
 
 
 @dataclass
@@ -99,6 +127,7 @@ class SweepConfig:
     dry_run: bool = False
     block_major_version_bump_to: str = ""
     now: datetime | None = None
+    clock: Callable[[], datetime | None] | None = None
 
 
 @dataclass
@@ -106,6 +135,7 @@ class SweepOutcome:
     merged: list[int] = field(default_factory=list)
     skipped: list[tuple[int, str]] = field(default_factory=list)
     would_merge: list[int] = field(default_factory=list)
+    labeled: list[int] = field(default_factory=list)
     exit_code: int = 0
 
 
@@ -126,6 +156,12 @@ def write_github_output(name: str, value: str) -> None:
 
 def parse_csv(value: str) -> list[str]:
     return [part.strip() for part in value.split(",") if part.strip()]
+
+
+def resolve_now(config: SweepConfig) -> datetime | None:
+    if config.clock is not None:
+        return config.clock()
+    return config.now
 
 
 def now_in_chicago(now: datetime | None = None) -> datetime:
@@ -182,6 +218,18 @@ def is_semver_major(from_version: str, to_version: str) -> bool:
     return end[0] > start[0]
 
 
+def is_zero_x_minor_bump(from_version: str, to_version: str) -> bool:
+    start = parse_version(from_version)
+    end = parse_version(to_version)
+    if start is None or end is None:
+        return False
+    return start[0] == 0 and end[0] == 0 and end[1] > start[1]
+
+
+def versions_are_parseable(from_version: str, to_version: str) -> bool:
+    return parse_version(from_version) is not None and parse_version(to_version) is not None
+
+
 def compare_versions(left: str, right: str) -> int | None:
     parsed_left = parse_version(left)
     parsed_right = parse_version(right)
@@ -196,6 +244,10 @@ def compare_versions(left: str, right: str) -> int | None:
 
 def normalize_package(name: str) -> str:
     return name.strip().strip("`").strip().lower()
+
+
+def normalize_repo(name: str) -> str:
+    return name.strip().lower()
 
 
 def _clean_version(value: str) -> str:
@@ -263,6 +315,25 @@ def updates_include_major(updates: Sequence[PackageUpdate], title: str = "", bod
     return False
 
 
+def conservative_version_block(updates: Sequence[PackageUpdate]) -> str | None:
+    if not updates:
+        return "Could not identify the packages this Dependabot pull request updates."
+    for update in updates:
+        if update.from_version == "0.0.0" and update.to_version == "0.0.0" and update.update_type:
+            continue
+        if not versions_are_parseable(update.from_version, update.to_version):
+            return (
+                f"{update.package} has unparseable versions "
+                f"{update.from_version!r} -> {update.to_version!r}."
+            )
+        if is_zero_x_minor_bump(update.from_version, update.to_version):
+            return (
+                f"{update.package} is a 0.x minor bump "
+                f"({update.from_version} -> {update.to_version}), which is treated as unsafe."
+            )
+    return None
+
+
 def blocked_by_version_guard(updates: Sequence[PackageUpdate], guard: str) -> str | None:
     tokens = parse_csv(guard)
     if not tokens:
@@ -295,7 +366,12 @@ def path_is_blocked(path: str) -> bool:
         normalized = normalized[2:]
     normalized = normalized.lstrip("/")
     lowered = normalized.lower()
+    basename = lowered.rsplit("/", 1)[-1]
     if lowered.endswith(".sql"):
+        return True
+    if basename.startswith("wrangler") or basename.startswith("dockerfile") or basename == "fly.toml":
+        return True
+    if lowered == ".github/dependabot.yml" or lowered.endswith("/.github/dependabot.yml"):
         return True
     padded = f"/{lowered}"
     for marker in BLOCKED_PATH_MARKERS:
@@ -312,9 +388,39 @@ def blocked_paths(paths: Iterable[str]) -> list[str]:
 
 
 def is_dependabot_author(login: str | None) -> bool:
-    if not login:
-        return False
-    return login.strip().lower() in DEPENDABOT_LOGINS
+    return (login or "").strip() == DEPENDABOT_PR_AUTHOR
+
+
+def commit_login(commit: dict[str, Any], field: str) -> str:
+    actor = commit.get(field) or {}
+    if isinstance(actor, dict):
+        return str(actor.get("login") or "")
+    return ""
+
+
+def commits_are_trusted(commits: Sequence[dict[str, Any]]) -> tuple[bool, str]:
+    if not commits:
+        return False, "The pull request commit list is empty."
+    for commit in commits:
+        sha = str(commit.get("sha") or commit.get("oid") or "unknown")
+        author = commit_login(commit, "author")
+        committer = commit_login(commit, "committer")
+        if author not in TRUSTED_COMMIT_LOGINS or committer not in TRUSTED_COMMIT_LOGINS:
+            return False, (
+                f"Commit {sha} is authored by {author or 'unknown'!r} and committed by "
+                f"{committer or 'unknown'!r}; every commit must be dependabot[bot] or web-flow."
+            )
+    return True, "Every commit is authored and committed by dependabot[bot] or web-flow."
+
+
+def pull_request_is_cross_repository(details: dict[str, Any]) -> bool:
+    if details.get("isCrossRepository") is True:
+        return True
+    head = str(details.get("headRepoFullName") or "")
+    base = str(details.get("baseRepoFullName") or "")
+    if not head or not base:
+        return True
+    return normalize_repo(head) != normalize_repo(base)
 
 
 def alert_package_name(alert: dict[str, Any]) -> str:
@@ -325,7 +431,9 @@ def alert_package_name(alert: dict[str, Any]) -> str:
 
 def alert_patched_version(alert: dict[str, Any]) -> str:
     vulnerability = alert.get("security_vulnerability") or {}
-    patched = vulnerability.get("first_patched_version") or {}
+    patched = vulnerability.get("first_patched_version")
+    if patched is None:
+        return ""
     if isinstance(patched, dict):
         return str(patched.get("identifier") or "")
     return str(patched or "")
@@ -342,10 +450,11 @@ def package_addresses_open_alert(
     ]
     if not matches:
         return False
-    patched_versions = [alert_patched_version(alert) for alert in matches]
-    known = [version for version in patched_versions if version]
+    known = [alert_patched_version(alert) for alert in matches if alert_patched_version(alert)]
     if not known:
-        return True
+        return False
+    if not versions_are_parseable(update.to_version, known[0]):
+        return False
     for patched in known:
         comparison = compare_versions(update.to_version, patched)
         if comparison is None:
@@ -361,8 +470,9 @@ def tier_allows_updates(
     alerts: Sequence[dict[str, Any]],
 ) -> tuple[bool, str]:
     normalized_tier = tier.strip().upper()
-    if not updates:
-        return False, "Could not identify the packages this Dependabot pull request updates."
+    conservative = conservative_version_block(updates)
+    if conservative:
+        return False, conservative
     if normalized_tier == "B":
         return True, "Tier B allows non-major security, minor, and patch updates."
     if normalized_tier != "A":
@@ -376,22 +486,53 @@ def tier_allows_updates(
         names = ", ".join(missing)
         return False, (
             "Tier A requires every updated package to address an open Dependabot "
-            f"security alert. These packages do not: {names}."
+            f"security alert with a patched version the target release satisfies. "
+            f"These packages do not: {names}."
         )
     return True, "Tier A confirmed that every updated package addresses an open security alert."
+
+
+def check_sort_key(check: CheckResult) -> tuple[str, int]:
+    return (check.completed_at or check.started_at or "", check.check_id)
+
+
+def latest_checks_by_name(
+    checks: Sequence[CheckResult], head_sha: str
+) -> dict[str, CheckResult]:
+    latest: dict[str, CheckResult] = {}
+    for check in checks:
+        if check.sha.lower() != head_sha.lower() or not check.name:
+            continue
+        current = latest.get(check.name)
+        if current is None or check_sort_key(check) >= check_sort_key(current):
+            latest[check.name] = check
+    return latest
 
 
 def latest_check_for_name(
     name: str, checks: Sequence[CheckResult], head_sha: str
 ) -> CheckResult | None:
-    matching = [
-        check
-        for check in checks
-        if check.name == name and check.sha.lower() == head_sha.lower()
-    ]
-    if not matching:
-        return None
-    return matching[-1]
+    return latest_checks_by_name(checks, head_sha).get(name)
+
+
+def check_is_blocking(check: CheckResult) -> bool:
+    if not check.completed:
+        return True
+    conclusion = (check.conclusion or "").upper()
+    if conclusion in BLOCKING_CHECK_CONCLUSIONS:
+        return True
+    return conclusion not in {"SUCCESS", "NEUTRAL", "SKIPPED"}
+
+
+def all_latest_checks_are_clean(
+    checks: Sequence[CheckResult], head_sha: str
+) -> tuple[bool, str]:
+    latest = latest_checks_by_name(checks, head_sha)
+    for name, check in latest.items():
+        if check_is_blocking(check):
+            state = check.conclusion or ("pending" if not check.completed else "unknown")
+            return False, f"Check {name!r} is {state!r} on {head_sha}."
+    return True, f"No failing or pending checks on {head_sha}."
 
 
 def required_checks_are_green(
@@ -413,6 +554,9 @@ def required_checks_are_green(
             return False, (
                 f"Required check {name!r} concluded {check.conclusion!r} on {head_sha}."
             )
+    clean, clean_reason = all_latest_checks_are_clean(checks, head_sha)
+    if not clean:
+        return False, clean_reason
     return True, f"Every required check is SUCCESS on {head_sha}."
 
 
@@ -421,10 +565,8 @@ def merge_state_allows_merge(mergeable: str, merge_state_status: str) -> tuple[b
     state_value = (merge_state_status or "").upper()
     if mergeable_value != "MERGEABLE":
         return False, f"mergeable is {mergeable_value or 'UNKNOWN'}, not MERGEABLE."
-    if state_value in {"DIRTY", "BEHIND"}:
-        return False, f"mergeStateStatus is {state_value}."
-    if state_value in {"", "UNKNOWN"}:
-        return False, "mergeStateStatus is unknown."
+    if state_value != "CLEAN":
+        return False, f"mergeStateStatus is {state_value or 'UNKNOWN'}, not CLEAN."
     return True, f"mergeable={mergeable_value}, mergeStateStatus={state_value}."
 
 
@@ -456,6 +598,33 @@ def default_gh_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def flatten_paginated(data: Any) -> list[Any]:
+    if isinstance(data, list) and data and isinstance(data[0], list):
+        flattened: list[Any] = []
+        for page in data:
+            flattened.extend(page)
+        return flattened
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        if all("check_runs" in page for page in data):
+            runs: list[Any] = []
+            for page in data:
+                runs.extend(page.get("check_runs") or [])
+            return runs
+        if all("statuses" in page for page in data):
+            statuses: list[Any] = []
+            for page in data:
+                statuses.extend(page.get("statuses") or [])
+            return statuses
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        if "check_runs" in data:
+            return list(data.get("check_runs") or [])
+        if "statuses" in data:
+            return list(data.get("statuses") or [])
+    return []
+
+
 class GitHubClient:
     def __init__(self, repo: str, runner: GhRunner | None = None) -> None:
         self.repo = repo
@@ -476,17 +645,8 @@ class GitHubClient:
         if not raw.strip():
             return [] if paginate else {}
         data = json.loads(raw)
-        if paginate and isinstance(data, list) and data and isinstance(data[0], list):
-            flattened: list[Any] = []
-            for page in data:
-                flattened.extend(page)
-            return flattened
-        if paginate and isinstance(data, list) and data and isinstance(data[0], dict):
-            if all("check_runs" in page for page in data):
-                runs: list[Any] = []
-                for page in data:
-                    runs.extend(page.get("check_runs") or [])
-                return runs
+        if paginate:
+            return flatten_paginated(data)
         return data
 
     def repo_default_branch(self) -> str:
@@ -494,25 +654,45 @@ class GitHubClient:
         return str(data.get("default_branch") or "")
 
     def list_open_prs(self) -> list[dict[str, Any]]:
-        raw = self.run(
-            [
-                "gh",
-                "pr",
-                "list",
-                "--repo",
-                self.repo,
-                "--state",
-                "open",
-                "--limit",
-                "100",
-                "--json",
-                "number,title,isDraft,author,baseRefName,headRefOid,url",
-            ]
+        data = self.api_json(
+            f"repos/{self.repo}/pulls?state=open&per_page=100",
+            paginate=True,
         )
-        return json.loads(raw or "[]")
+        pulls = data if isinstance(data, list) else []
+        summaries: list[dict[str, Any]] = []
+        for item in pulls:
+            if not isinstance(item, dict):
+                continue
+            head = item.get("head") or {}
+            base = item.get("base") or {}
+            summaries.append(
+                {
+                    "number": item.get("number"),
+                    "title": item.get("title"),
+                    "isDraft": bool(item.get("draft")),
+                    "author": {"login": ((item.get("user") or {}).get("login")) or ""},
+                    "baseRefName": (base.get("ref") if isinstance(base, dict) else "") or "",
+                    "headRefOid": (head.get("sha") if isinstance(head, dict) else "") or "",
+                    "isCrossRepository": (
+                        ((head.get("repo") or {}).get("full_name") or "")
+                        != ((base.get("repo") or {}).get("full_name") or "")
+                    ),
+                    "headRepoFullName": ((head.get("repo") or {}).get("full_name")) or "",
+                    "baseRepoFullName": ((base.get("repo") or {}).get("full_name")) or "",
+                }
+            )
+        return summaries
+
+    def pr_commits(self, number: int) -> list[dict[str, Any]]:
+        data = self.api_json(
+            f"repos/{self.repo}/pulls/{number}/commits?per_page=100",
+            paginate=True,
+        )
+        return data if isinstance(data, list) else []
 
     def pr_details(self, number: int) -> dict[str, Any]:
-        raw = self.run(
+        rest = self.api_json(f"repos/{self.repo}/pulls/{number}")
+        view_raw = self.run(
             [
                 "gh",
                 "pr",
@@ -521,14 +701,37 @@ class GitHubClient:
                 "--repo",
                 self.repo,
                 "--json",
-                "number,title,body,isDraft,author,baseRefName,headRefOid,"
-                "mergeable,mergeStateStatus,commits,labels",
+                "mergeable,mergeStateStatus,isCrossRepository,headRepository,headRepositoryOwner",
             ]
         )
-        return json.loads(raw)
+        view = json.loads(view_raw or "{}")
+        head = rest.get("head") or {}
+        base = rest.get("base") or {}
+        head_repo = ((head.get("repo") or {}).get("full_name")) or ""
+        base_repo = ((base.get("repo") or {}).get("full_name")) or self.repo
+        commits = self.pr_commits(number)
+        return {
+            "number": rest.get("number") or number,
+            "title": rest.get("title") or "",
+            "body": rest.get("body") or "",
+            "isDraft": bool(rest.get("draft")),
+            "author": {"login": ((rest.get("user") or {}).get("login")) or ""},
+            "baseRefName": (base.get("ref") if isinstance(base, dict) else "") or "",
+            "headRefOid": (head.get("sha") if isinstance(head, dict) else "") or "",
+            "mergeable": view.get("mergeable") or "",
+            "mergeStateStatus": view.get("mergeStateStatus") or "",
+            "isCrossRepository": bool(view.get("isCrossRepository"))
+            or (head_repo.lower() != base_repo.lower() if head_repo and base_repo else True),
+            "headRepoFullName": head_repo,
+            "baseRepoFullName": base_repo,
+            "commits": commits,
+        }
 
     def pr_files(self, number: int) -> list[str]:
-        data = self.api_json(f"repos/{self.repo}/pulls/{number}/files", paginate=True)
+        data = self.api_json(
+            f"repos/{self.repo}/pulls/{number}/files?per_page=100",
+            paginate=True,
+        )
         files = data if isinstance(data, list) else []
         paths: list[str] = []
         for item in files:
@@ -563,17 +766,21 @@ class GitHubClient:
                     conclusion=conclusion,
                     completed=status.lower() == "completed",
                     source="check-run",
+                    completed_at=str(run.get("completed_at") or ""),
+                    started_at=str(run.get("started_at") or ""),
+                    check_id=int(run.get("id") or 0),
                 )
             )
-        statuses = self.api_json(f"repos/{self.repo}/commits/{sha}/statuses?per_page=100")
+        statuses = self.api_json(
+            f"repos/{self.repo}/commits/{sha}/statuses?per_page=100",
+            paginate=True,
+        )
         if isinstance(statuses, dict):
             statuses = statuses.get("statuses") or []
-        seen_contexts: set[str] = set()
         for status in statuses or []:
             context = str(status.get("context") or "")
-            if not context or context in seen_contexts:
+            if not context:
                 continue
-            seen_contexts.add(context)
             state = str(status.get("state") or "")
             results.append(
                 CheckResult(
@@ -582,6 +789,9 @@ class GitHubClient:
                     conclusion=state,
                     completed=state.lower() != "pending",
                     source="status",
+                    completed_at=str(status.get("updated_at") or status.get("created_at") or ""),
+                    started_at=str(status.get("created_at") or ""),
+                    check_id=int(status.get("id") or 0),
                 )
             )
         return results
@@ -644,14 +854,17 @@ class GitHubClient:
         command.extend(["--repo", self.repo])
         self.run(command)
 
-    def dispatch_workflow(self, workflow: str) -> None:
-        self.run(["gh", "workflow", "run", workflow, "--repo", self.repo, "--ref", "main"])
-
 
 def commit_messages_from_pr(details: dict[str, Any]) -> list[str]:
     messages: list[str] = []
     for commit in details.get("commits") or []:
-        message = commit.get("messageHeadline") or ""
+        nested = commit.get("commit") or {}
+        message = (
+            commit.get("messageHeadline")
+            or nested.get("message")
+            or commit.get("message")
+            or ""
+        )
         body = commit.get("messageBody") or ""
         combined = f"{message}\n{body}".strip()
         if combined:
@@ -673,6 +886,11 @@ def evaluate_pull_request(
         return False, f"PR #{number} is a draft.", False
     if not is_dependabot_author(author):
         return False, f"PR #{number} author is {author!r}, not dependabot[bot].", False
+    if pull_request_is_cross_repository(details):
+        return False, f"PR #{number} is a cross-repository or fork pull request.", False
+    commits_ok, commits_reason = commits_are_trusted(details.get("commits") or [])
+    if not commits_ok:
+        return False, f"PR #{number} skipped: {commits_reason}", False
     base = str(details.get("baseRefName") or "")
     if base != "main" or default_branch != "main":
         return False, (
@@ -693,9 +911,16 @@ def evaluate_pull_request(
     if is_major:
         return False, f"PR #{number} is a semver-major update.", True
 
+    conservative = conservative_version_block(updates)
+    if conservative:
+        return False, f"PR #{number} skipped: {conservative}", False
+
     guard_reason = blocked_by_version_guard(updates, config.block_major_version_bump_to)
     if guard_reason:
         return False, f"PR #{number} skipped: {guard_reason}", False
+
+    if not files:
+        return False, f"PR #{number} skipped: changed-file list is empty or could not be fetched.", False
 
     denied = blocked_paths(files)
     if denied:
@@ -726,9 +951,18 @@ def evaluate_pull_request(
     ), False
 
 
+def tier_allowed_for_repo(repo: str, tier: str) -> tuple[bool, str]:
+    if normalize_repo(repo) in TIER_A_ONLY_REPOS and tier.strip().upper() != "A":
+        return False, (
+            f"{repo} is a live-customer repository and only accepts tier A. "
+            f"Refusing tier {tier!r}."
+        )
+    return True, ""
+
+
 def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepOutcome:
     outcome = SweepOutcome()
-    proceed, window_message = time_window_decision(config.now, config.dry_run)
+    proceed, window_message = time_window_decision(resolve_now(config), config.dry_run)
     log(window_message)
     if not proceed:
         write_github_output("merged_count", "0")
@@ -736,6 +970,12 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
 
     if config.tier.strip().upper() not in {"A", "B"}:
         log(f"tier must be A or B, got {config.tier!r}.")
+        outcome.exit_code = 1
+        write_github_output("merged_count", "0")
+        return outcome
+    repo_ok, repo_reason = tier_allowed_for_repo(config.repo, config.tier)
+    if not repo_ok:
+        log(repo_reason)
         outcome.exit_code = 1
         write_github_output("merged_count", "0")
         return outcome
@@ -772,14 +1012,23 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
             continue
 
         details = gh.pr_details(number)
-        files = gh.pr_files(number)
+        try:
+            files = gh.pr_files(number)
+        except Exception as exc:  # noqa: BLE001 - fail closed on file fetch errors
+            reason = f"PR #{number} skipped: could not fetch changed files ({exc})."
+            log(reason)
+            outcome.skipped.append((number, reason))
+            continue
         head_sha = str(details.get("headRefOid") or "")
         checks = gh.checks_for_sha(head_sha) if head_sha else []
         eligible, reason, is_major = evaluate_pull_request(
             details, files, checks, alerts, config, default_branch
         )
-        if is_major:
+        if is_major and not config.dry_run:
             gh.add_major_label(number)
+            outcome.labeled.append(number)
+        elif is_major and config.dry_run:
+            log(f"DRY RUN: would label PR #{number} as {MAJOR_LABEL}, but dry_run forbids writes.")
         if not eligible:
             log(reason)
             outcome.skipped.append((number, reason))
@@ -792,15 +1041,17 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
             merges_done += 1
             continue
 
+        proceed, window_message = time_window_decision(resolve_now(config), dry_run=False)
+        if not proceed:
+            log(window_message)
+            log(f"Time window closed before merging PR #{number}. Stopping.")
+            break
+
         log(f"Merging PR #{number} with: {' '.join(command)}")
         gh.merge_pr(number, head_sha)
         outcome.merged.append(number)
         merges_done += 1
         log(f"Merged PR #{number} at {head_sha}.")
-
-    if outcome.merged and config.deploy_dispatch and not config.dry_run:
-        log(f"Dispatching {config.deploy_dispatch} on main after a successful merge.")
-        gh.dispatch_workflow(config.deploy_dispatch)
 
     if config.dry_run:
         log(
@@ -819,9 +1070,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tier", default=os.environ.get("TIER", ""))
     parser.add_argument(
         "--required-checks", default=os.environ.get("REQUIRED_CHECKS", "")
-    )
-    parser.add_argument(
-        "--deploy-dispatch", default=os.environ.get("DEPLOY_DISPATCH", "")
     )
     parser.add_argument(
         "--max-merges",
@@ -849,7 +1097,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo=args.repo,
         tier=args.tier,
         required_checks=parse_csv(args.required_checks),
-        deploy_dispatch=args.deploy_dispatch.strip(),
         max_merges=args.max_merges,
         dry_run=bool(args.dry_run),
         block_major_version_bump_to=args.block_major_version_bump_to,
@@ -858,6 +1105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         outcome = run_sweep(config)
     except Exception as exc:  # noqa: BLE001 - fail closed with a clear log line
         log(f"Sweep failed closed: {exc}")
+        write_github_output("merged_count", "0")
         return 1
     return outcome.exit_code
 

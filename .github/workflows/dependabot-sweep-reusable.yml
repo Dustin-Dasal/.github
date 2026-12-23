@@ -54,9 +54,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: dependabot-sweep-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   sweep:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
@@ -68,10 +73,31 @@ jobs:
       - name: Check out sweep scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: Dustin-Dasal/.github
-          ref: ${{ github.job_workflow_sha }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: .dependabot-sweep
           persist-credentials: false
+
+      - name: Verify checkout matches the called workflow SHA
+        env:
+          EXPECTED_SHA: ${{ job.workflow_sha }}
+          EXPECTED_REPOSITORY: ${{ job.workflow_repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EXPECTED_SHA}" ]; then
+            echo "job.workflow_sha is empty; refusing to run sweep scripts from an unknown revision."
+            exit 1
+          fi
+          if [ -z "${EXPECTED_REPOSITORY}" ]; then
+            echo "job.workflow_repository is empty; refusing to continue."
+            exit 1
+          fi
+          actual="$(git -C .dependabot-sweep rev-parse HEAD)"
+          if [ "${actual}" != "${EXPECTED_SHA}" ]; then
+            echo "Checked out ${actual}, expected workflow SHA ${EXPECTED_SHA}."
+            exit 1
+          fi
+          echo "Sweep scripts match ${EXPECTED_REPOSITORY}@${EXPECTED_SHA}."
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -86,7 +112,6 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           TIER: ${{ inputs.tier }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
-          DEPLOY_DISPATCH: ${{ inputs.deploy_dispatch }}
           MAX_MERGES: ${{ inputs.max_merges }}
           DRY_RUN: ${{ inputs.dry_run }}
           BLOCK_MAJOR_VERSION_BUMP_TO: ${{ inputs.block_major_version_bump_to }}
@@ -99,6 +124,7 @@ jobs:
     needs: sweep
     if: ${{ inputs.deploy_dispatch != '' && inputs.dry_run == false && needs.sweep.outputs.merged_count != '0' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       actions: write
       contents: read

@@ -62,13 +62,43 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
         raise ValidationError("required_checks must be a required input.")
     if "--auto" in text or "--admin" in text:
         raise ValidationError(f"{path} must never pass --auto or --admin.")
+    if "github.job_workflow_sha" in text:
+        raise ValidationError(
+            f"{path} uses github.job_workflow_sha, which is not a valid github context property."
+        )
+    if "job.workflow_sha" not in text or "job.workflow_repository" not in text:
+        raise ValidationError(
+            f"{path} must check out scripts with job.workflow_sha and job.workflow_repository."
+        )
+    if "git -C .dependabot-sweep rev-parse HEAD" not in text:
+        raise ValidationError(f"{path} must verify the checked-out workflow SHA.")
+    concurrency = data.get("concurrency") or {}
+    if not concurrency or concurrency.get("cancel-in-progress") is not False:
+        raise ValidationError(f"{path} must set concurrency.cancel-in-progress to false.")
     jobs = data.get("jobs") or {}
-    if "sweep" not in jobs:
-        raise ValidationError(f"{path} must define a sweep job.")
+    if "sweep" not in jobs or "deploy" not in jobs:
+        raise ValidationError(f"{path} must define sweep and deploy jobs.")
+    for job_name in ("sweep", "deploy"):
+        if jobs[job_name].get("timeout-minutes") != 10:
+            raise ValidationError(f"{job_name} must set timeout-minutes: 10.")
     sweep_permissions = (jobs["sweep"].get("permissions")) or data.get("permissions") or {}
     for needed in ("contents", "pull-requests", "security-events"):
         if needed not in sweep_permissions:
             raise ValidationError(f"sweep job is missing permission {needed}.")
+    if "actions" in sweep_permissions:
+        raise ValidationError("sweep job must not request actions permission.")
+    deploy_permissions = jobs["deploy"].get("permissions") or {}
+    if deploy_permissions.get("actions") != "write":
+        raise ValidationError("deploy job must hold actions: write.")
+    if "gh workflow run" in text and "DEPLOY_DISPATCH" not in text:
+        raise ValidationError("workflow dispatch must stay in the deploy job.")
+
+
+def validate_ci(path: Path, text: str) -> None:
+    if "actionlint" not in text:
+        raise ValidationError(f"{path} must run actionlint.")
+    if "sha256sum -c" not in text:
+        raise ValidationError(f"{path} must verify the actionlint download checksum.")
 
 
 def validate_all() -> list[str]:
@@ -85,6 +115,8 @@ def validate_all() -> list[str]:
         assert_sha_pins(path, text)
         if path == reusable:
             validate_reusable(path, data, text)
+        if path == ci:
+            validate_ci(path, text)
         checked.append(str(path.relative_to(ROOT)))
     for path in sorted(WORKFLOW_DIR.glob("*.yml")):
         if path in {reusable, ci}:
