@@ -113,9 +113,22 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
     if jobs["sweep"].get("timeout-minutes") != 10:
         raise ValidationError("sweep must set timeout-minutes: 10.")
     sweep_permissions = (jobs["sweep"].get("permissions")) or data.get("permissions") or {}
-    for needed in ("contents", "pull-requests", "security-events", "issues"):
-        if needed not in sweep_permissions:
-            raise ValidationError(f"sweep job is missing permission {needed}.")
+    for needed, level in (
+        ("contents", "write"),
+        ("pull-requests", "write"),
+        ("issues", "write"),
+        ("checks", "read"),
+        ("statuses", "read"),
+        ("vulnerability-alerts", "read"),
+    ):
+        if sweep_permissions.get(needed) != level:
+            raise ValidationError(
+                f"sweep job must declare {needed}: {level}."
+            )
+    if "security-events" in sweep_permissions:
+        raise ValidationError(
+            "sweep job must not request unused security-events permission."
+        )
     for block in permission_blocks(data):
         if "actions" in block:
             raise ValidationError(f"{path} must not request actions permission.")

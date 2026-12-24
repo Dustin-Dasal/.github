@@ -10,8 +10,10 @@
 #       permissions:
 #         contents: write
 #         pull-requests: write
-#         security-events: read
 #         issues: write
+#         checks: read
+#         statuses: read
+#         vulnerability-alerts: read
 #
 # Required inputs: tier, required_checks.
 # Optional inputs: max_merges, dry_run, block_major_version_bump_to.
@@ -71,8 +73,10 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      security-events: read
       issues: write
+      checks: read
+      statuses: read
+      vulnerability-alerts: read
     outputs:
       merged_count: ${{ steps.sweep.outputs.merged_count }}
     steps:
