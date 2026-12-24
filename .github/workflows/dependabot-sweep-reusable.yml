@@ -2,7 +2,8 @@
 #
 #   jobs:
 #     sweep:
-#       uses: Dustin-Dasal/.github/.github/workflows/dependabot-sweep-reusable.yml@main
+#       uses: Dustin-Dasal/.github/.github/workflows/dependabot-sweep-reusable.yml@10b1b6b2458c1468e1c77e093292699715bb1191
+#       # Pin to the 40-character commit SHA you reviewed. Do not use a moving ref such as main.
 #       with:
 #         tier: A
 #         required_checks: "CI"

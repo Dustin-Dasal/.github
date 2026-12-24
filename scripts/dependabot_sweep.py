@@ -16,7 +16,8 @@ from zoneinfo import ZoneInfo
 
 CT = ZoneInfo("America/Chicago")
 DEPENDABOT_PR_AUTHOR = "dependabot[bot]"
-TRUSTED_COMMIT_LOGINS = frozenset({"dependabot[bot]", "web-flow"})
+TRUSTED_COMMIT_AUTHORS = frozenset({DEPENDABOT_PR_AUTHOR})
+TRUSTED_COMMIT_COMMITTERS = frozenset({DEPENDABOT_PR_AUTHOR, "web-flow"})
 MAJOR_LABEL = "dependabot-major"
 WINDOW_START_HOUR = 6
 WINDOW_END_HOUR = 23
@@ -88,8 +89,16 @@ METADATA_TYPE_RE = re.compile(
     re.IGNORECASE,
 )
 TABLE_ROW_RE = re.compile(
-    rf"^\|\s*`?(?P<pkg>[^|`]+?)`?\s*\|\s*`?(?P<frm>{VERSION_TOKEN})`?\s*\|\s*`?(?P<to>{VERSION_TOKEN})`?\s*\|",
+    rf"^\|\s*`?(?P<pkg>[^|]+?)`?\s*\|\s*`?(?P<frm>{VERSION_TOKEN})`?\s*\|\s*`?(?P<to>{VERSION_TOKEN})`?\s*\|",
     re.MULTILINE,
+)
+MARKDOWN_LINK_RE = re.compile(r"^\[(?P<label>[^\]]+)\]\([^)]+\)$")
+DETAILS_BLOCK_RE = re.compile(r"<details\b[^>]*>.*?</details>", re.IGNORECASE | re.DOTALL)
+DEPENDABOT_CONFIG_PATHS = frozenset(
+    {
+        ".github/dependabot.yml",
+        ".github/dependabot.yaml",
+    }
 )
 VERSION_RE = re.compile(
     r"^v?(?P<major>\d+)(?:\.(?P<minor>\d+))?(?:\.(?P<patch>\d+))?",
@@ -242,8 +251,16 @@ def compare_versions(left: str, right: str) -> int | None:
     return 0
 
 
+def strip_markdown_link(value: str) -> str:
+    text = value.strip().strip("`").strip()
+    match = MARKDOWN_LINK_RE.match(text)
+    if match:
+        return match.group("label").strip().strip("`").strip()
+    return text
+
+
 def normalize_package(name: str) -> str:
-    return name.strip().strip("`").strip().lower()
+    return strip_markdown_link(name).lower()
 
 
 def normalize_repo(name: str) -> str:
@@ -258,7 +275,7 @@ def extract_updates(title: str, body: str, commit_messages: Iterable[str] = ()) 
     found: dict[tuple[str, str, str], PackageUpdate] = {}
 
     def add(package: str, from_version: str, to_version: str, update_type: str = "") -> None:
-        package = package.strip().strip("`")
+        package = strip_markdown_link(package)
         from_version = _clean_version(from_version)
         to_version = _clean_version(to_version)
         if not package or not from_version or not to_version:
@@ -275,7 +292,7 @@ def extract_updates(title: str, body: str, commit_messages: Iterable[str] = ()) 
     if title_match and "group" not in title_match.group("pkg").lower():
         add(title_match.group("pkg"), title_match.group("frm"), title_match.group("to"))
 
-    haystacks = [body or "", *(commit_messages or ())]
+    haystacks = [DETAILS_BLOCK_RE.sub("", body or ""), *(commit_messages or ())]
     for text in haystacks:
         for match in FROM_TO_RE.finditer(text):
             package = match.group("pkg_link") or match.group("pkg_tick") or match.group("pkg_bare")
@@ -371,7 +388,9 @@ def path_is_blocked(path: str) -> bool:
         return True
     if basename.startswith("wrangler") or basename.startswith("dockerfile") or basename == "fly.toml":
         return True
-    if lowered == ".github/dependabot.yml" or lowered.endswith("/.github/dependabot.yml"):
+    if lowered in DEPENDABOT_CONFIG_PATHS or any(
+        lowered.endswith(f"/{path}") for path in DEPENDABOT_CONFIG_PATHS
+    ):
         return True
     padded = f"/{lowered}"
     for marker in BLOCKED_PATH_MARKERS:
@@ -405,12 +424,16 @@ def commits_are_trusted(commits: Sequence[dict[str, Any]]) -> tuple[bool, str]:
         sha = str(commit.get("sha") or commit.get("oid") or "unknown")
         author = commit_login(commit, "author")
         committer = commit_login(commit, "committer")
-        if author not in TRUSTED_COMMIT_LOGINS or committer not in TRUSTED_COMMIT_LOGINS:
+        if author not in TRUSTED_COMMIT_AUTHORS or committer not in TRUSTED_COMMIT_COMMITTERS:
             return False, (
                 f"Commit {sha} is authored by {author or 'unknown'!r} and committed by "
-                f"{committer or 'unknown'!r}; every commit must be dependabot[bot] or web-flow."
+                f"{committer or 'unknown'!r}; every commit must be authored by dependabot[bot] "
+                "and committed by dependabot[bot] or web-flow."
             )
-    return True, "Every commit is authored and committed by dependabot[bot] or web-flow."
+    return True, (
+        "Every commit is authored by dependabot[bot] and committed by "
+        "dependabot[bot] or web-flow."
+    )
 
 
 def pull_request_is_cross_repository(details: dict[str, Any]) -> bool:

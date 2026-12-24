@@ -516,6 +516,7 @@ class Round1DenylistAndFileFetchTests(unittest.TestCase):
             ".do/app.yaml",
             "fly.toml",
             ".github/dependabot.yml",
+            ".github/dependabot.yaml",
         ]
         for path in blocked:
             self.assertTrue(sweep.path_is_blocked(path), path)
@@ -691,6 +692,134 @@ class Round1WorkflowHardeningTests(unittest.TestCase):
         source = (ROOT / "scripts/dependabot_sweep.py").read_text(encoding="utf-8")
         self.assertIn("pulls?state=open&per_page=100", source)
         self.assertNotIn("--limit", source)
+
+
+class Round2CommitAuthorTests(unittest.TestCase):
+    def test_round2_rejects_commit_authored_by_web_flow(self) -> None:
+        config = sweep.SweepConfig(repo="Dustin-Dasal/example", tier="B", required_checks=["CI"])
+        details = eligible_details(
+            commits=[
+                {
+                    "sha": "abc123",
+                    "author": {"login": "web-flow"},
+                    "committer": {"login": "web-flow"},
+                    "commit": {"message": "Bump requests from 2.31.0 to 2.32.0"},
+                }
+            ]
+        )
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            details, ["requirements.txt"], FakeGitHubClient().checks, [], config, "main"
+        )
+        self.assertFalse(eligible)
+        self.assertIn("web-flow", reason)
+        trusted, trusted_reason = sweep.commits_are_trusted(details["commits"])
+        self.assertFalse(trusted)
+        self.assertIn("authored by 'web-flow'", trusted_reason)
+
+    def test_round2_accepts_dependabot_author_with_web_flow_committer(self) -> None:
+        config = sweep.SweepConfig(repo="Dustin-Dasal/example", tier="B", required_checks=["CI"])
+        details = eligible_details(commits=[trusted_commit()])
+        self.assertEqual(details["commits"][0]["author"]["login"], "dependabot[bot]")
+        self.assertEqual(details["commits"][0]["committer"]["login"], "web-flow")
+        trusted, trusted_reason = sweep.commits_are_trusted(details["commits"])
+        self.assertTrue(trusted, trusted_reason)
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            details, ["requirements.txt"], FakeGitHubClient().checks, [], config, "main"
+        )
+        self.assertTrue(eligible, reason)
+
+
+class Round2GroupedTableMarkdownLinkTests(unittest.TestCase):
+    def test_round2_grouped_pr_table_markdown_links_match_tier_a_alerts(self) -> None:
+        title = "Bump the routine-minor-and-patch group with 2 updates"
+        body = """
+Bumps the routine-minor-and-patch group with 2 updates:
+
+| Package | From | To |
+| --- | --- | --- |
+| [tldts](https://github.com/remusao/tldts) | `7.6.6` | `7.6.9` |
+| [minimist](https://github.com/minimistjs/minimist) | `1.2.5` | `1.2.8` |
+"""
+        updates = sweep.extract_updates(title, body)
+        packages = {sweep.normalize_package(update.package) for update in updates}
+        self.assertEqual(packages, {"tldts", "minimist"})
+        self.assertNotIn("[tldts](https://github.com/remusao/tldts)", packages)
+        alerts = [
+            {
+                "state": "open",
+                "dependency": {"package": {"name": "tldts"}},
+                "security_vulnerability": {
+                    "first_patched_version": {"identifier": "7.6.9"}
+                },
+            },
+            {
+                "state": "open",
+                "dependency": {"package": {"name": "minimist"}},
+                "security_vulnerability": {
+                    "first_patched_version": {"identifier": "1.2.6"}
+                },
+            },
+        ]
+        allowed, reason = sweep.tier_allows_updates("A", updates, alerts)
+        self.assertTrue(allowed, reason)
+
+    def test_round2_grouped_pr_changelog_bumps_do_not_break_tier_a_matching(self) -> None:
+        title = "Bump the routine-minor-and-patch group with 2 updates"
+        body = """
+Bumps the routine-minor-and-patch group with 2 updates:
+
+| Package | From | To |
+| --- | --- | --- |
+| [tldts](https://github.com/remusao/tldts) | `7.6.6` | `7.6.9` |
+| [minimist](https://github.com/minimistjs/minimist) | `1.2.5` | `1.2.8` |
+
+Updates `tldts` from 7.6.6 to 7.6.9
+<details>
+<summary>Changelog</summary>
+<ul>
+<li>build(deps-dev): bump globals from 17.14.0 to 17.15.0</li>
+<li>build(deps-dev): bump prettier from 3.10.1 to 3.10.2</li>
+</ul>
+</details>
+"""
+        updates = sweep.extract_updates(title, body)
+        packages = {sweep.normalize_package(update.package) for update in updates}
+        self.assertEqual(packages, {"tldts", "minimist"})
+        alerts = [
+            {
+                "state": "open",
+                "dependency": {"package": {"name": "tldts"}},
+                "security_vulnerability": {
+                    "first_patched_version": {"identifier": "7.6.9"}
+                },
+            },
+            {
+                "state": "open",
+                "dependency": {"package": {"name": "minimist"}},
+                "security_vulnerability": {
+                    "first_patched_version": {"identifier": "1.2.6"}
+                },
+            },
+        ]
+        allowed, reason = sweep.tier_allows_updates("A", updates, alerts)
+        self.assertTrue(allowed, reason)
+
+
+class Round2DenylistAndPinExampleTests(unittest.TestCase):
+    def test_round2_denylist_blocks_dependabot_yaml(self) -> None:
+        self.assertTrue(sweep.path_is_blocked(".github/dependabot.yaml"))
+        self.assertTrue(sweep.path_is_blocked("nested/.github/dependabot.yaml"))
+        self.assertTrue(sweep.path_is_blocked(".github/dependabot.yml"))
+
+    def test_round2_reusable_workflow_example_pins_commit_sha(self) -> None:
+        text = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("dependabot-sweep-reusable.yml@main", text)
+        self.assertRegex(
+            text,
+            r"dependabot-sweep-reusable\.yml@[0-9a-f]{40}",
+        )
 
 
 class WorkflowYamlValidationTests(unittest.TestCase):
