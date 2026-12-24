@@ -538,8 +538,8 @@ class Round1DeployDispatchTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
             encoding="utf-8"
         )
-        self.assertIn("gh workflow run", workflow)
-        self.assertIn("needs.sweep.outputs.merged_count != '0'", workflow)
+        self.assertNotIn("gh workflow run", workflow)
+        self.assertIn("merged_count: ${{ steps.sweep.outputs.merged_count }}", workflow)
 
     def test_item5_successful_merge_does_not_dispatch_from_sweep(self) -> None:
         client = FakeGitHubClient()
@@ -547,7 +547,6 @@ class Round1DeployDispatchTests(unittest.TestCase):
             repo="Dustin-Dasal/example",
             tier="B",
             required_checks=["CI"],
-            deploy_dispatch="deploy.yml",
             now=ct(2026, 12, 23, 14, 30),
         )
         outcome = sweep.run_sweep(config, client)  # type: ignore[arg-type]
@@ -686,7 +685,7 @@ class Round1WorkflowHardeningTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
             encoding="utf-8"
         )
-        self.assertEqual(workflow.count("timeout-minutes: 10"), 2)
+        self.assertEqual(workflow.count("timeout-minutes: 10"), 1)
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("concurrency:", workflow)
         source = (ROOT / "scripts/dependabot_sweep.py").read_text(encoding="utf-8")
@@ -832,6 +831,35 @@ class WorkflowYamlValidationTests(unittest.TestCase):
         workflow_dir = ROOT / ".github" / "workflows"
         for path in workflow_dir.glob("*.yml"):
             validate_workflows.assert_sha_pins(path, path.read_text(encoding="utf-8"))
+
+    def test_reusable_workflow_has_no_deploy_job_or_actions_write(self) -> None:
+        path = ROOT / ".github/workflows/dependabot-sweep-reusable.yml"
+        data = validate_workflows.load_workflow(path)
+        jobs = data.get("jobs") or {}
+        self.assertNotIn("deploy", jobs)
+        self.assertIn("sweep", jobs)
+        for block in validate_workflows.permission_blocks(data):
+            self.assertNotIn("actions", block)
+        text = path.read_text(encoding="utf-8")
+        self.assertNotIn("actions: write", text)
+
+    def test_reusable_workflow_declares_merged_count_output(self) -> None:
+        path = ROOT / ".github/workflows/dependabot-sweep-reusable.yml"
+        data = validate_workflows.load_workflow(path)
+        trigger = validate_workflows.workflow_trigger(data)
+        outputs = ((trigger.get("workflow_call") or {}).get("outputs")) or {}
+        self.assertIn("merged_count", outputs)
+        value = str((outputs.get("merged_count") or {}).get("value") or "")
+        self.assertIn("jobs.sweep.outputs.merged_count", value)
+
+    def test_reusable_workflow_omits_deploy_dispatch_input(self) -> None:
+        path = ROOT / ".github/workflows/dependabot-sweep-reusable.yml"
+        data = validate_workflows.load_workflow(path)
+        trigger = validate_workflows.workflow_trigger(data)
+        inputs = ((trigger.get("workflow_call") or {}).get("inputs")) or {}
+        self.assertNotIn("deploy_dispatch", inputs)
+        self.assertIn("tier", inputs)
+        self.assertIn("required_checks", inputs)
 
 
 if __name__ == "__main__":

@@ -16,11 +16,30 @@ SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
 REQUIRED_INPUTS = {
     "tier",
     "required_checks",
-    "deploy_dispatch",
     "max_merges",
     "dry_run",
     "block_major_version_bump_to",
 }
+
+
+def workflow_trigger(data: dict) -> dict:
+    trigger = data.get("on") or data.get(True)
+    if not isinstance(trigger, dict):
+        return {}
+    return trigger
+
+
+def permission_blocks(data: dict) -> list[dict]:
+    blocks: list[dict] = []
+    top = data.get("permissions")
+    if isinstance(top, dict):
+        blocks.append(top)
+    jobs = data.get("jobs") or {}
+    if isinstance(jobs, dict):
+        for job in jobs.values():
+            if isinstance(job, dict) and isinstance(job.get("permissions"), dict):
+                blocks.append(job["permissions"])
+    return blocks
 
 
 class ValidationError(Exception):
@@ -49,10 +68,13 @@ def assert_sha_pins(path: Path, text: str) -> None:
 
 
 def validate_reusable(path: Path, data: dict, text: str) -> None:
-    trigger = data.get("on") or data.get(True)
-    if not isinstance(trigger, dict) or "workflow_call" not in trigger:
+    trigger = workflow_trigger(data)
+    if "workflow_call" not in trigger:
         raise ValidationError(f"{path} must trigger on workflow_call.")
-    inputs = ((trigger.get("workflow_call") or {}).get("inputs")) or {}
+    workflow_call = trigger.get("workflow_call") or {}
+    inputs = workflow_call.get("inputs") or {}
+    if "deploy_dispatch" in inputs:
+        raise ValidationError(f"{path} must not declare the deploy_dispatch input.")
     missing = REQUIRED_INPUTS - set(inputs)
     if missing:
         raise ValidationError(f"{path} is missing workflow_call inputs: {sorted(missing)}")
@@ -60,6 +82,14 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
         raise ValidationError("tier must be a required input.")
     if inputs["required_checks"].get("required") is not True:
         raise ValidationError("required_checks must be a required input.")
+    outputs = workflow_call.get("outputs") or {}
+    merged_count = outputs.get("merged_count") or {}
+    if not isinstance(merged_count, dict):
+        raise ValidationError(f"{path} must declare on.workflow_call.outputs.merged_count.")
+    if "jobs.sweep.outputs.merged_count" not in str(merged_count.get("value") or ""):
+        raise ValidationError(
+            f"{path} must map on.workflow_call.outputs.merged_count to jobs.sweep.outputs.merged_count."
+        )
     if "--auto" in text or "--admin" in text:
         raise ValidationError(f"{path} must never pass --auto or --admin.")
     if "github.job_workflow_sha" in text:
@@ -76,22 +106,21 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
     if not concurrency or concurrency.get("cancel-in-progress") is not False:
         raise ValidationError(f"{path} must set concurrency.cancel-in-progress to false.")
     jobs = data.get("jobs") or {}
-    if "sweep" not in jobs or "deploy" not in jobs:
-        raise ValidationError(f"{path} must define sweep and deploy jobs.")
-    for job_name in ("sweep", "deploy"):
-        if jobs[job_name].get("timeout-minutes") != 10:
-            raise ValidationError(f"{job_name} must set timeout-minutes: 10.")
+    if "sweep" not in jobs:
+        raise ValidationError(f"{path} must define the sweep job.")
+    if "deploy" in jobs:
+        raise ValidationError(f"{path} must not define a deploy job.")
+    if jobs["sweep"].get("timeout-minutes") != 10:
+        raise ValidationError("sweep must set timeout-minutes: 10.")
     sweep_permissions = (jobs["sweep"].get("permissions")) or data.get("permissions") or {}
-    for needed in ("contents", "pull-requests", "security-events"):
+    for needed in ("contents", "pull-requests", "security-events", "issues"):
         if needed not in sweep_permissions:
             raise ValidationError(f"sweep job is missing permission {needed}.")
-    if "actions" in sweep_permissions:
-        raise ValidationError("sweep job must not request actions permission.")
-    deploy_permissions = jobs["deploy"].get("permissions") or {}
-    if deploy_permissions.get("actions") != "write":
-        raise ValidationError("deploy job must hold actions: write.")
-    if "gh workflow run" in text and "DEPLOY_DISPATCH" not in text:
-        raise ValidationError("workflow dispatch must stay in the deploy job.")
+    for block in permission_blocks(data):
+        if "actions" in block:
+            raise ValidationError(f"{path} must not request actions permission.")
+    if "gh workflow run" in text:
+        raise ValidationError(f"{path} must not dispatch workflows.")
 
 
 def validate_ci(path: Path, text: str) -> None:

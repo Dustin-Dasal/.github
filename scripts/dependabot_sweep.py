@@ -131,7 +131,6 @@ class SweepConfig:
     repo: str
     tier: str
     required_checks: list[str]
-    deploy_dispatch: str = ""
     max_merges: int = 1
     dry_run: bool = False
     block_major_version_bump_to: str = ""
