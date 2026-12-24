@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install YAML parser
+        run: python3 -m pip install --disable-pip-version-check pyyaml==6.0.2
+
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          version="1.17.1"
+          archive="actionlint_${version}_linux_amd64.tar.gz"
+          curl -sSfL -o "${archive}" \
+            "https://github.com/kjanat/actionlint/releases/download/v${version}/${archive}"
+          echo "6bfe0f49f0e108b9b23732baf7de63bfa4d89174fa40f9cb98feb9676df3318f  ${archive}" | sha256sum -c -
+          tar -xzf "${archive}" actionlint
+          ./actionlint -version
+
+      - name: Run unit tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Validate workflow YAML
+        run: python3 scripts/validate_workflows.py
+
+      - name: Lint GitHub Actions workflows
+        run: ./actionlint -color

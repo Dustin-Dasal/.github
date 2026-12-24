@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+"""Unit tests for the Dependabot sweep gates."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import dependabot_sweep as sweep  # noqa: E402
+import validate_workflows  # noqa: E402
+
+CT = ZoneInfo("America/Chicago")
+
+
+def ct(year: int, month: int, day: int, hour: int, minute: int) -> datetime:
+    return datetime(year, month, day, hour, minute, tzinfo=CT)
+
+
+def trusted_commit(sha: str = "abc123") -> dict:
+    return {
+        "sha": sha,
+        "author": {"login": "dependabot[bot]"},
+        "committer": {"login": "web-flow"},
+        "commit": {"message": "Bump requests from 2.31.0 to 2.32.0"},
+    }
+
+
+def eligible_details(**overrides) -> dict:
+    details = {
+        "number": 12,
+        "title": "Bump requests from 2.31.0 to 2.32.0",
+        "body": "Bumps [requests](https://github.com/psf/requests) from 2.31.0 to 2.32.0.",
+        "isDraft": False,
+        "author": {"login": "dependabot[bot]"},
+        "baseRefName": "main",
+        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "isCrossRepository": False,
+        "headRepoFullName": "Dustin-Dasal/example",
+        "baseRepoFullName": "Dustin-Dasal/example",
+        "commits": [trusted_commit()],
+    }
+    details.update(overrides)
+    return details
+
+
+class TimeWindowGateTests(unittest.TestCase):
+    def test_time_window_allows_0620_ct(self) -> None:
+        self.assertTrue(sweep.is_within_merge_window(ct(2026, 12, 23, 6, 20)))
+
+    def test_time_window_allows_2250_ct(self) -> None:
+        self.assertTrue(sweep.is_within_merge_window(ct(2026, 12, 23, 22, 50)))
+
+    def test_time_window_blocks_hour_before_6(self) -> None:
+        self.assertFalse(sweep.is_within_merge_window(ct(2026, 12, 23, 5, 30)))
+
+    def test_time_window_blocks_hour_23_or_later(self) -> None:
+        self.assertFalse(sweep.is_within_merge_window(ct(2026, 12, 23, 23, 20)))
+
+    def test_time_window_blocks_minute_before_20(self) -> None:
+        self.assertFalse(sweep.is_within_merge_window(ct(2026, 12, 23, 10, 19)))
+
+    def test_time_window_blocks_minute_after_50(self) -> None:
+        self.assertFalse(sweep.is_within_merge_window(ct(2026, 12, 23, 10, 51)))
+
+    def test_time_window_allows_minute_20_and_50(self) -> None:
+        self.assertTrue(sweep.is_within_merge_window(ct(2026, 12, 23, 14, 20)))
+        self.assertTrue(sweep.is_within_merge_window(ct(2026, 12, 23, 14, 50)))
+
+    def test_outside_window_exits_without_merging(self) -> None:
+        proceed, message = sweep.time_window_decision(ct(2026, 12, 23, 23, 10), dry_run=False)
+        self.assertFalse(proceed)
+        self.assertIn("merging nothing", message)
+
+    def test_dry_run_bypasses_time_window_without_merging(self) -> None:
+        proceed, message = sweep.time_window_decision(ct(2026, 12, 23, 2, 5), dry_run=True)
+        self.assertTrue(proceed)
+        self.assertIn("dry_run is true", message)
+        self.assertIn("without merging", message)
+
+
+class SemverMajorDetectionTests(unittest.TestCase):
+    def test_semver_major_detects_first_component_bump(self) -> None:
+        self.assertTrue(sweep.is_semver_major("1.2.3", "2.0.0"))
+        self.assertTrue(sweep.is_semver_major("0.9.1", "1.0.0"))
+
+    def test_semver_minor_and_patch_are_not_major(self) -> None:
+        self.assertFalse(sweep.is_semver_major("1.2.3", "1.3.0"))
+        self.assertFalse(sweep.is_semver_major("1.2.3", "1.2.4"))
+
+    def test_semver_major_detected_from_dependabot_title(self) -> None:
+        updates = sweep.extract_updates("Bump lodash from 4.17.21 to 5.0.0", "")
+        self.assertTrue(sweep.updates_include_major(updates, "Bump lodash from 4.17.21 to 5.0.0"))
+
+    def test_semver_major_detected_from_pr_body_metadata(self) -> None:
+        body = """
+Bumps [django](https://github.com/django/django) from 4.2.16 to 5.0.1.
+updated-dependencies:
+- dependency-name: django
+  update-type: version-update:semver-major
+"""
+        updates = sweep.extract_updates("Bump django from 4.2.16 to 5.0.1", body)
+        self.assertTrue(
+            sweep.updates_include_major(updates, "Bump django from 4.2.16 to 5.0.1", body)
+        )
+
+    def test_grouped_pr_with_any_major_is_major(self) -> None:
+        title = "Bump the npm group with 2 updates"
+        body = """
+Bumps [lodash](https://github.com/lodash/lodash) from 4.17.20 to 4.17.21.
+Bumps [react](https://github.com/facebook/react) from 17.0.2 to 18.2.0.
+"""
+        updates = sweep.extract_updates(title, body)
+        packages = {update.package for update in updates}
+        self.assertEqual(packages, {"lodash", "react"})
+        self.assertTrue(sweep.updates_include_major(updates, title, body))
+
+    def test_block_major_version_bump_to_guard(self) -> None:
+        updates = [sweep.PackageUpdate("seedlabtools", "1.4.2", "2.0.0")]
+        reason = sweep.blocked_by_version_guard(updates, "2.")
+        self.assertIsNotNone(reason)
+        self.assertIsNone(
+            sweep.blocked_by_version_guard(
+                [sweep.PackageUpdate("seedlabtools", "1.4.2", "1.4.3")],
+                "seedlabtools:2.",
+            )
+        )
+
+
+class TierFilteringTests(unittest.TestCase):
+    def test_tier_a_allows_only_packages_with_open_alerts(self) -> None:
+        updates = [sweep.PackageUpdate("lodash", "4.17.20", "4.17.21")]
+        alerts = [
+            {
+                "state": "open",
+                "dependency": {"package": {"name": "lodash"}},
+                "security_vulnerability": {
+                    "first_patched_version": {"identifier": "4.17.21"}
+                },
+            }
+        ]
+        allowed, reason = sweep.tier_allows_updates("A", updates, alerts)
+        self.assertTrue(allowed, reason)
+
+    def test_tier_a_skips_when_any_package_lacks_open_alert(self) -> None:
+        updates = [
+            sweep.PackageUpdate("lodash", "4.17.20", "4.17.21"),
+            sweep.PackageUpdate("chalk", "4.1.0", "4.1.2"),
+        ]
+        alerts = [
+            {
+                "state": "open",
+                "dependency": {"package": {"name": "lodash"}},
+                "security_vulnerability": {
+                    "first_patched_version": {"identifier": "4.17.21"}
+                },
+            }
+        ]
+        allowed, reason = sweep.tier_allows_updates("A", updates, alerts)
+        self.assertFalse(allowed)
+        self.assertIn("chalk", reason)
+
+    def test_tier_a_skips_when_bump_does_not_reach_patched_version(self) -> None:
+        updates = [sweep.PackageUpdate("lodash", "4.17.19", "4.17.20")]
+        alerts = [
+            {
+                "state": "open",
+                "dependency": {"package": {"name": "lodash"}},
+                "security_vulnerability": {
+                    "first_patched_version": {"identifier": "4.17.21"}
+                },
+            }
+        ]
+        allowed, _reason = sweep.tier_allows_updates("A", updates, alerts)
+        self.assertFalse(allowed)
+
+    def test_tier_b_allows_non_major_minor_and_patch(self) -> None:
+        updates = [sweep.PackageUpdate("requests", "2.31.0", "2.32.0")]
+        allowed, reason = sweep.tier_allows_updates("B", updates, [])
+        self.assertTrue(allowed, reason)
+
+    def test_tier_b_still_blocks_major_during_pr_evaluation(self) -> None:
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="B",
+            required_checks=["CI"],
+        )
+        details = eligible_details(
+            title="Bump django from 4.2.16 to 5.1.0",
+            body="Bumps django from 4.2.16 to 5.1.0.",
+        )
+        eligible, reason, is_major = sweep.evaluate_pull_request(
+            details, ["requirements.txt"], [], [], config, "main"
+        )
+        self.assertFalse(eligible)
+        self.assertTrue(is_major)
+        self.assertIn("semver-major", reason)
+
+
+class PathDenylistTests(unittest.TestCase):
+    def test_denylist_blocks_github_workflows(self) -> None:
+        self.assertTrue(sweep.path_is_blocked(".github/workflows/ci.yml"))
+        self.assertTrue(sweep.path_is_blocked("nested/.github/workflows/deploy.yml"))
+
+    def test_denylist_blocks_migrations_drizzle_prisma_sql(self) -> None:
+        self.assertTrue(sweep.path_is_blocked("app/migrations/0002_add_table.py"))
+        self.assertTrue(sweep.path_is_blocked("drizzle/0001_init.sql"))
+        self.assertTrue(sweep.path_is_blocked("prisma/schema.prisma"))
+        self.assertTrue(sweep.path_is_blocked("db/schema.sql"))
+
+    def test_denylist_blocks_auth_session_stripe_billing_payment(self) -> None:
+        self.assertTrue(sweep.path_is_blocked("src/auth/login.py"))
+        self.assertTrue(sweep.path_is_blocked("lib/session_store.ts"))
+        self.assertTrue(sweep.path_is_blocked("payments/stripe_client.py"))
+        self.assertTrue(sweep.path_is_blocked("billing/invoice.py"))
+        self.assertTrue(sweep.path_is_blocked("app/payment_intent.py"))
+
+    def test_denylist_blocks_privacy_terms_pricing_checkout_consent_secret(self) -> None:
+        self.assertTrue(sweep.path_is_blocked("docs/privacy.md"))
+        self.assertTrue(sweep.path_is_blocked("docs/terms.md"))
+        self.assertTrue(sweep.path_is_blocked("web/pricing.tsx"))
+        self.assertTrue(sweep.path_is_blocked("web/checkout.ts"))
+        self.assertTrue(sweep.path_is_blocked("web/consent.ts"))
+        self.assertTrue(sweep.path_is_blocked("config/secret_store.py"))
+
+    def test_denylist_allows_ordinary_lockfile_and_manifest(self) -> None:
+        self.assertFalse(sweep.path_is_blocked("package-lock.json"))
+        self.assertFalse(sweep.path_is_blocked("requirements.txt"))
+        self.assertFalse(sweep.path_is_blocked("go.mod"))
+        self.assertEqual(sweep.blocked_paths(["package.json", "package-lock.json"]), [])
+
+
+class RequiredCheckVerificationTests(unittest.TestCase):
+    head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    def _check(self, name: str, conclusion: str, sha: str | None = None, completed: bool = True):
+        return sweep.CheckResult(
+            name=name,
+            sha=sha or self.head,
+            conclusion=conclusion,
+            completed=completed,
+            source="check-run",
+        )
+
+    def test_required_checks_all_success_on_exact_head_sha(self) -> None:
+        checks = [
+            self._check("CI", "SUCCESS"),
+            self._check("lint", "success"),
+        ]
+        ok, reason = sweep.required_checks_are_green(["CI", "lint"], checks, self.head)
+        self.assertTrue(ok, reason)
+
+    def test_required_checks_fail_when_any_check_missing(self) -> None:
+        checks = [self._check("CI", "SUCCESS")]
+        ok, reason = sweep.required_checks_are_green(["CI", "lint"], checks, self.head)
+        self.assertFalse(ok)
+        self.assertIn("missing", reason)
+
+    def test_required_checks_fail_when_check_not_success(self) -> None:
+        checks = [self._check("CI", "FAILURE")]
+        ok, reason = sweep.required_checks_are_green(["CI"], checks, self.head)
+        self.assertFalse(ok)
+        self.assertIn("FAILURE", reason)
+
+    def test_required_checks_fail_when_sha_does_not_match(self) -> None:
+        other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        checks = [self._check("CI", "SUCCESS", sha=other)]
+        ok, reason = sweep.required_checks_are_green(["CI"], checks, self.head)
+        self.assertFalse(ok)
+        self.assertIn("missing", reason)
+
+    def test_required_checks_fail_when_check_is_pending(self) -> None:
+        checks = [self._check("CI", "pending", completed=False)]
+        ok, reason = sweep.required_checks_are_green(["CI"], checks, self.head)
+        self.assertFalse(ok)
+        self.assertIn("not completed", reason)
+
+    def test_mergeable_dirty_or_behind_is_rejected(self) -> None:
+        ok, reason = sweep.merge_state_allows_merge("MERGEABLE", "DIRTY")
+        self.assertFalse(ok)
+        self.assertIn("DIRTY", reason)
+        ok, reason = sweep.merge_state_allows_merge("MERGEABLE", "BEHIND")
+        self.assertFalse(ok)
+        self.assertIn("BEHIND", reason)
+        ok, reason = sweep.merge_state_allows_merge("CONFLICTING", "CLEAN")
+        self.assertFalse(ok)
+        ok, reason = sweep.merge_state_allows_merge("MERGEABLE", "CLEAN")
+        self.assertTrue(ok, reason)
+        for blocked in ("BLOCKED", "UNSTABLE", "DRAFT", "UNKNOWN", "HAS_HOOKS"):
+            ok, reason = sweep.merge_state_allows_merge("MERGEABLE", blocked)
+            self.assertFalse(ok, blocked)
+            self.assertIn(blocked, reason)
+
+    def test_empty_required_checks_fail_closed(self) -> None:
+        ok, reason = sweep.required_checks_are_green([], [self._check("CI", "SUCCESS")], self.head)
+        self.assertFalse(ok)
+        self.assertIn("empty", reason)
+
+
+class MergeCommandConstructionTests(unittest.TestCase):
+    def test_merge_command_uses_squash_delete_branch_and_match_head_commit(self) -> None:
+        sha = "cccccccccccccccccccccccccccccccccccccccc"
+        command = sweep.build_merge_command(42, sha)
+        self.assertEqual(
+            command,
+            [
+                "gh",
+                "pr",
+                "merge",
+                "42",
+                "--squash",
+                "--delete-branch",
+                "--match-head-commit",
+                sha,
+            ],
+        )
+
+    def test_merge_command_never_includes_auto_or_admin(self) -> None:
+        command = sweep.build_merge_command(7, "dddddddddddddddddddddddddddddddddddddddd")
+        self.assertNotIn("--auto", command)
+        self.assertNotIn("--admin", command)
+
+
+class AuthorAndDraftGateTests(unittest.TestCase):
+    def test_author_must_be_dependabot_bot(self) -> None:
+        self.assertTrue(sweep.is_dependabot_author("dependabot[bot]"))
+        self.assertFalse(sweep.is_dependabot_author("app/dependabot"))
+        self.assertFalse(sweep.is_dependabot_author("dependabot"))
+        self.assertFalse(sweep.is_dependabot_author("ddasal"))
+
+    def test_draft_dependabot_pr_is_skipped(self) -> None:
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="B",
+            required_checks=["CI"],
+        )
+        details = eligible_details(number=3, isDraft=True)
+        eligible, reason, _is_major = sweep.evaluate_pull_request(
+            details, ["requirements.txt"], [], [], config, "main"
+        )
+        self.assertFalse(eligible)
+        self.assertIn("draft", reason)
+
+
+class FakeGitHubClient:
+    def __init__(self) -> None:
+        self.labeled: list[int] = []
+        self.merged: list[tuple[int, str]] = []
+        self.dispatched: list[str] = []
+        self.details = eligible_details()
+        self.files = ["requirements.txt"]
+        self.checks = [
+            sweep.CheckResult(
+                name="CI",
+                sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                conclusion="SUCCESS",
+                completed=True,
+                source="check-run",
+                completed_at="2026-12-23T16:30:00Z",
+                check_id=2,
+            )
+        ]
+
+    def repo_default_branch(self) -> str:
+        return "main"
+
+    def open_dependabot_alerts(self) -> list:
+        return []
+
+    def list_open_prs(self) -> list[dict]:
+        return [
+            {
+                "number": 12,
+                "isDraft": False,
+                "author": {"login": "dependabot[bot]"},
+                "baseRefName": "main",
+            }
+        ]
+
+    def pr_details(self, number: int) -> dict:
+        return self.details
+
+    def pr_files(self, number: int) -> list[str]:
+        return self.files
+
+    def checks_for_sha(self, sha: str) -> list:
+        return self.checks
+
+    def add_major_label(self, number: int) -> None:
+        self.labeled.append(number)
+
+    def merge_pr(self, number: int, head_sha: str) -> None:
+        self.merged.append((number, head_sha))
+
+    def dispatch_workflow(self, workflow: str) -> None:
+        self.dispatched.append(workflow)
+
+
+class Round1CheckoutAndWorkflowTests(unittest.TestCase):
+    def test_item1_reusable_workflow_uses_job_workflow_sha(self) -> None:
+        text = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(encoding="utf-8")
+        self.assertIn("ref: ${{ job.workflow_sha }}", text)
+        self.assertIn("repository: ${{ job.workflow_repository }}", text)
+        self.assertNotIn("github.job_workflow_sha", text)
+        self.assertIn("git -C .dependabot-sweep rev-parse HEAD", text)
+        self.assertIn("job.workflow_sha is empty", text)
+
+    def test_item1_ci_installs_and_runs_actionlint(self) -> None:
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("actionlint", text)
+        self.assertIn("sha256sum -c", text)
+        self.assertIn("./actionlint -color", text)
+
+
+class Round1AuthorForkCommitTests(unittest.TestCase):
+    def test_item2_rejects_bare_dependabot_and_fork_prs(self) -> None:
+        config = sweep.SweepConfig(repo="Dustin-Dasal/example", tier="B", required_checks=["CI"])
+        bare = eligible_details(author={"login": "dependabot"})
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            bare, ["requirements.txt"], FakeGitHubClient().checks, [], config, "main"
+        )
+        self.assertFalse(eligible)
+        self.assertIn("dependabot[bot]", reason)
+
+        fork = eligible_details(
+            isCrossRepository=True,
+            headRepoFullName="someone/example",
+        )
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            fork, ["requirements.txt"], FakeGitHubClient().checks, [], config, "main"
+        )
+        self.assertFalse(eligible)
+        self.assertIn("cross-repository", reason)
+
+    def test_item2_rejects_human_commit_and_empty_commit_list(self) -> None:
+        config = sweep.SweepConfig(repo="Dustin-Dasal/example", tier="B", required_checks=["CI"])
+        human = eligible_details(
+            commits=[
+                trusted_commit(),
+                {
+                    "sha": "def456",
+                    "author": {"login": "ddasal"},
+                    "committer": {"login": "ddasal"},
+                },
+            ]
+        )
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            human, ["requirements.txt"], FakeGitHubClient().checks, [], config, "main"
+        )
+        self.assertFalse(eligible)
+        self.assertIn("ddasal", reason)
+
+        empty = eligible_details(commits=[])
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            empty, ["requirements.txt"], FakeGitHubClient().checks, [], config, "main"
+        )
+        self.assertFalse(eligible)
+        self.assertIn("empty", reason)
+
+
+class Round1LatestCheckSelectionTests(unittest.TestCase):
+    head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    def test_item3_newest_check_run_wins_over_stale_success(self) -> None:
+        checks = [
+            sweep.CheckResult(
+                name="CI",
+                sha=self.head,
+                conclusion="SUCCESS",
+                completed=True,
+                source="check-run",
+                completed_at="2026-12-23T16:00:00Z",
+                check_id=1,
+            ),
+            sweep.CheckResult(
+                name="CI",
+                sha=self.head,
+                conclusion="FAILURE",
+                completed=True,
+                source="check-run",
+                completed_at="2026-12-23T17:00:00Z",
+                check_id=9,
+            ),
+        ]
+        latest = sweep.latest_check_for_name("CI", checks, self.head)
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest.conclusion, "FAILURE")
+        ok, reason = sweep.required_checks_are_green(["CI"], checks, self.head)
+        self.assertFalse(ok)
+        self.assertIn("FAILURE", reason)
+
+    def test_item3_check_and_status_fetch_is_paginated(self) -> None:
+        source = (ROOT / "scripts/dependabot_sweep.py").read_text(encoding="utf-8")
+        self.assertIn("check-runs?per_page=100", source)
+        self.assertIn("statuses?per_page=100", source)
+        self.assertIn("paginate=True", source)
+
+
+class Round1DenylistAndFileFetchTests(unittest.TestCase):
+    def test_item4_denylist_blocks_infra_and_dependabot_config(self) -> None:
+        blocked = [
+            "archive/old.txt",
+            "wrangler.toml",
+            "wrangler.json",
+            "wrangler.dev.toml",
+            "Dockerfile",
+            "docker/Dockerfile.prod",
+            "checker/scan.py",
+            ".do/app.yaml",
+            "fly.toml",
+            ".github/dependabot.yml",
+        ]
+        for path in blocked:
+            self.assertTrue(sweep.path_is_blocked(path), path)
+
+    def test_item4_empty_changed_file_list_fails_closed(self) -> None:
+        config = sweep.SweepConfig(repo="Dustin-Dasal/example", tier="B", required_checks=["CI"])
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            eligible_details(), [], FakeGitHubClient().checks, [], config, "main"
+        )
+        self.assertFalse(eligible)
+        self.assertIn("empty", reason)
+
+
+class Round1DeployDispatchTests(unittest.TestCase):
+    def test_item5_sweep_script_never_dispatches_workflows(self) -> None:
+        source = (ROOT / "scripts/dependabot_sweep.py").read_text(encoding="utf-8")
+        self.assertNotIn("gh workflow run", source)
+        self.assertNotIn("dispatch_workflow", source)
+        workflow = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("gh workflow run", workflow)
+        self.assertIn("needs.sweep.outputs.merged_count != '0'", workflow)
+
+    def test_item5_successful_merge_does_not_dispatch_from_sweep(self) -> None:
+        client = FakeGitHubClient()
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="B",
+            required_checks=["CI"],
+            deploy_dispatch="deploy.yml",
+            now=ct(2026, 12, 23, 14, 30),
+        )
+        outcome = sweep.run_sweep(config, client)  # type: ignore[arg-type]
+        self.assertEqual(outcome.merged, [12])
+        self.assertEqual(client.dispatched, [])
+
+
+class Round1TierAVersionMatchingTests(unittest.TestCase):
+    def test_item6_from_to_regex_keeps_multi_dot_versions(self) -> None:
+        body = "Bumps [lodash](https://github.com/lodash/lodash) from 4.17.20 to 4.17.21."
+        updates = sweep.extract_updates("Bump the npm group with 1 update", body)
+        self.assertEqual(len(updates), 1)
+        self.assertEqual(updates[0].from_version, "4.17.20")
+        self.assertEqual(updates[0].to_version, "4.17.21")
+        titled = sweep.extract_updates("Bump foo from v2.3.4 to v2.3.5", "")
+        self.assertEqual(titled[0].from_version, "v2.3.4")
+        self.assertEqual(titled[0].to_version, "v2.3.5")
+
+    def test_item6_tier_a_rejects_alert_without_patched_version(self) -> None:
+        updates = [sweep.PackageUpdate("lodash", "4.17.20", "4.17.21")]
+        alerts = [
+            {
+                "state": "open",
+                "dependency": {"package": {"name": "lodash"}},
+                "security_vulnerability": {"first_patched_version": None},
+            }
+        ]
+        allowed, reason = sweep.tier_allows_updates("A", updates, alerts)
+        self.assertFalse(allowed)
+        self.assertIn("lodash", reason)
+
+    def test_item6_zero_x_minor_and_unparseable_versions_are_skipped(self) -> None:
+        allowed, reason = sweep.tier_allows_updates(
+            "B", [sweep.PackageUpdate("pkg", "0.1.0", "0.2.0")], []
+        )
+        self.assertFalse(allowed)
+        self.assertIn("0.x minor", reason)
+        allowed, reason = sweep.tier_allows_updates(
+            "B", [sweep.PackageUpdate("pkg", "latest", "nightly")], []
+        )
+        self.assertFalse(allowed)
+        self.assertIn("unparseable", reason)
+
+
+class Round1CheckCompletenessAndMergeStateTests(unittest.TestCase):
+    head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    def test_item7_failing_check_outside_required_list_blocks_merge(self) -> None:
+        checks = [
+            sweep.CheckResult("CI", self.head, "SUCCESS", True, "check-run", "2026-12-23T16:00:00Z", check_id=1),
+            sweep.CheckResult("lint", self.head, "FAILURE", True, "check-run", "2026-12-23T16:01:00Z", check_id=2),
+        ]
+        ok, reason = sweep.required_checks_are_green(["CI"], checks, self.head)
+        self.assertFalse(ok)
+        self.assertIn("lint", reason)
+
+    def test_item7_merge_state_must_be_clean(self) -> None:
+        for blocked in ("BLOCKED", "UNSTABLE", "DIRTY", "BEHIND", "DRAFT", "UNKNOWN"):
+            ok, reason = sweep.merge_state_allows_merge("MERGEABLE", blocked)
+            self.assertFalse(ok)
+            self.assertIn(blocked, reason)
+        ok, reason = sweep.merge_state_allows_merge("MERGEABLE", "CLEAN")
+        self.assertTrue(ok, reason)
+
+
+class Round1TimeWindowRecheckTests(unittest.TestCase):
+    def test_item8_window_requires_hour_and_minute_bounds(self) -> None:
+        self.assertTrue(sweep.is_within_merge_window(ct(2026, 12, 23, 6, 20)))
+        self.assertTrue(sweep.is_within_merge_window(ct(2026, 12, 23, 22, 50)))
+        self.assertFalse(sweep.is_within_merge_window(ct(2026, 12, 23, 6, 19)))
+        self.assertFalse(sweep.is_within_merge_window(ct(2026, 12, 23, 22, 51)))
+        self.assertFalse(sweep.is_within_merge_window(ct(2026, 12, 23, 23, 20)))
+        self.assertFalse(sweep.is_within_merge_window(ct(2026, 12, 23, 5, 50)))
+
+    def test_item8_rechecks_window_immediately_before_each_merge(self) -> None:
+        times = iter(
+            [
+                ct(2026, 12, 23, 14, 30),
+                ct(2026, 12, 23, 22, 51),
+            ]
+        )
+        client = FakeGitHubClient()
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="B",
+            required_checks=["CI"],
+            clock=lambda: next(times),
+        )
+        outcome = sweep.run_sweep(config, client)  # type: ignore[arg-type]
+        self.assertEqual(outcome.merged, [])
+        self.assertEqual(client.merged, [])
+
+
+class Round1LiveCustomerTierTests(unittest.TestCase):
+    def test_item9_refuses_tier_b_on_live_customer_repos(self) -> None:
+        for repo in ("Dustin-Dasal/axiaos", "Dustin-Dasal/thewatchbill"):
+            ok, reason = sweep.tier_allowed_for_repo(repo, "B")
+            self.assertFalse(ok)
+            self.assertIn("tier A", reason)
+            outcome = sweep.run_sweep(
+                sweep.SweepConfig(
+                    repo=repo,
+                    tier="B",
+                    required_checks=["CI"],
+                    now=ct(2026, 12, 23, 14, 30),
+                ),
+                FakeGitHubClient(),  # type: ignore[arg-type]
+            )
+            self.assertEqual(outcome.exit_code, 1)
+            self.assertEqual(outcome.merged, [])
+
+
+class Round1DryRunReadOnlyTests(unittest.TestCase):
+    def test_item10_dry_run_does_not_label_or_merge(self) -> None:
+        client = FakeGitHubClient()
+        client.details = eligible_details(
+            title="Bump django from 4.2.16 to 5.1.0",
+            body="Bumps django from 4.2.16 to 5.1.0.",
+        )
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="B",
+            required_checks=["CI"],
+            dry_run=True,
+            now=ct(2026, 12, 23, 2, 5),
+        )
+        outcome = sweep.run_sweep(config, client)  # type: ignore[arg-type]
+        self.assertEqual(client.labeled, [])
+        self.assertEqual(client.merged, [])
+        self.assertEqual(outcome.labeled, [])
+        self.assertEqual(outcome.merged, [])
+
+
+class Round1WorkflowHardeningTests(unittest.TestCase):
+    def test_item11_timeout_concurrency_and_pr_pagination(self) -> None:
+        workflow = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(workflow.count("timeout-minutes: 10"), 2)
+        self.assertIn("cancel-in-progress: false", workflow)
+        self.assertIn("concurrency:", workflow)
+        source = (ROOT / "scripts/dependabot_sweep.py").read_text(encoding="utf-8")
+        self.assertIn("pulls?state=open&per_page=100", source)
+        self.assertNotIn("--limit", source)
+
+
+class WorkflowYamlValidationTests(unittest.TestCase):
+    def test_reusable_and_ci_workflow_yaml_validate(self) -> None:
+        checked = validate_workflows.validate_all()
+        self.assertIn(".github/workflows/dependabot-sweep-reusable.yml", checked)
+        self.assertIn(".github/workflows/ci.yml", checked)
+
+    def test_all_actions_are_pinned_to_full_shas(self) -> None:
+        workflow_dir = ROOT / ".github" / "workflows"
+        for path in workflow_dir.glob("*.yml"):
+            validate_workflows.assert_sha_pins(path, path.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
