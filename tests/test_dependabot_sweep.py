@@ -843,6 +843,26 @@ class WorkflowYamlValidationTests(unittest.TestCase):
         text = path.read_text(encoding="utf-8")
         self.assertNotIn("actions: write", text)
 
+    def test_sweep_job_declares_read_only_check_status_and_alert_permissions(self) -> None:
+        path = ROOT / ".github/workflows/dependabot-sweep-reusable.yml"
+        data = validate_workflows.load_workflow(path)
+        jobs = data.get("jobs") or {}
+        permissions = jobs["sweep"].get("permissions") or {}
+        self.assertEqual(permissions.get("checks"), "read")
+        self.assertEqual(permissions.get("statuses"), "read")
+        self.assertEqual(permissions.get("vulnerability-alerts"), "read")
+        self.assertNotEqual(permissions.get("checks"), "write")
+        self.assertNotEqual(permissions.get("statuses"), "write")
+        self.assertNotEqual(permissions.get("vulnerability-alerts"), "write")
+        self.assertNotIn("actions", permissions)
+        self.assertNotIn("security-events", permissions)
+        text = path.read_text(encoding="utf-8")
+        self.assertNotIn("actions: write", text)
+        self.assertNotIn("security-events", text)
+        self.assertIn("checks: read", text)
+        self.assertIn("statuses: read", text)
+        self.assertIn("vulnerability-alerts: read", text)
+
     def test_reusable_workflow_declares_merged_count_output(self) -> None:
         path = ROOT / ".github/workflows/dependabot-sweep-reusable.yml"
         data = validate_workflows.load_workflow(path)
