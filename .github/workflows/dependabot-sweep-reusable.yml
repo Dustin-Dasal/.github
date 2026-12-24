@@ -13,6 +13,12 @@
 #         security-events: read
 #         issues: write
 #
+# Required inputs: tier, required_checks.
+# Optional inputs: max_merges, dry_run, block_major_version_bump_to.
+# Output: merged_count (from jobs.sweep.outputs.merged_count).
+# Callers that want a post-sweep deploy can add a local job with needs: sweep
+# and the actions write permission. This reusable workflow does not request it.
+#
 # Tier A merges only non-major updates that fix open Dependabot alerts.
 # Tier B also allows non-major minor and patch updates. Semver-major updates
 # are never merged. The job stays inside the America/Chicago window unless
@@ -31,11 +37,6 @@ on:
         description: Comma-separated check names that must all be SUCCESS on the PR head SHA.
         type: string
         required: true
-      deploy_dispatch:
-        description: Optional workflow filename to dispatch on main after a successful merge.
-        type: string
-        required: false
-        default: ""
       max_merges:
         description: Maximum pull requests merged in one sweep run.
         type: number
@@ -51,6 +52,10 @@ on:
         type: string
         required: false
         default: ""
+    outputs:
+      merged_count:
+        description: Number of Dependabot pull requests merged in this sweep run.
+        value: ${{ jobs.sweep.outputs.merged_count }}
 
 permissions:
   contents: read
@@ -120,20 +125,3 @@ jobs:
         run: |
           set -euo pipefail
           python3 .dependabot-sweep/scripts/dependabot_sweep.py
-
-  deploy:
-    needs: sweep
-    if: ${{ inputs.deploy_dispatch != '' && inputs.dry_run == false && needs.sweep.outputs.merged_count != '0' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Dispatch deploy workflow on main
-        env:
-          GH_TOKEN: ${{ github.token }}
-          DEPLOY_DISPATCH: ${{ inputs.deploy_dispatch }}
-        run: |
-          set -euo pipefail
-          gh workflow run "${DEPLOY_DISPATCH}" --repo "${GITHUB_REPOSITORY}" --ref main
