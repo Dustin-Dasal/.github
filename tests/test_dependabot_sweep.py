@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from datetime import datetime, timedelta
@@ -1372,6 +1373,8 @@ class BoardSensitiveDependencyInspectionTests(unittest.TestCase):
                 {
                     "filename": "package-lock.json",
                     "patch": '+    "node_modules/jsonwebtoken": {\n+      "version": "9.0.2"\n',
+                    "base_content": npm_lock_json({"jsonwebtoken": "9.0.0"}),
+                    "head_content": npm_lock_json({"jsonwebtoken": "9.0.2"}),
                 }
             ],
             FakeGitHubClient().checks,
@@ -1476,6 +1479,17 @@ class BoardSplitTokenUseTests(unittest.TestCase):
         self.assertNotIn("inputs.dry_run && github.token || steps.app-token.outputs.token", workflow)
 
 
+def npm_lock_json(packages: dict[str, str]) -> str:
+    payload = {
+        "lockfileVersion": 3,
+        "packages": {
+            f"node_modules/{name}": {"version": version}
+            for name, version in packages.items()
+        },
+    }
+    return json.dumps(payload)
+
+
 REALISTIC_JSONWEBTOKEN_HUNK = """@@ -12,7 +12,7 @@
      "node_modules/jsonwebtoken": {
        "version": "9.0.0",
@@ -1547,7 +1561,14 @@ class PrecheckLockfilePatchParsingTests(unittest.TestCase):
                 title="Bump the production group",
                 body="Routine lockfile maintenance.",
             ),
-            [{"filename": "package-lock.json", "patch": REALISTIC_JSONWEBTOKEN_HUNK}],
+            [
+                {
+                    "filename": "package-lock.json",
+                    "patch": REALISTIC_JSONWEBTOKEN_HUNK,
+                    "base_content": npm_lock_json({"jsonwebtoken": "9.0.0"}),
+                    "head_content": npm_lock_json({"jsonwebtoken": "9.0.2"}),
+                }
+            ],
             FakeGitHubClient().checks,
             [],
             config,
@@ -1589,7 +1610,12 @@ class PrecheckPatchNamesStayOutOfUpdatesTests(unittest.TestCase):
             details,
             [
                 "package.json",
-                {"filename": "package-lock.json", "patch": ORDINARY_LODASH_HUNK},
+                {
+                    "filename": "package-lock.json",
+                    "patch": ORDINARY_LODASH_HUNK,
+                    "base_content": npm_lock_json({"lodash": "4.17.20"}),
+                    "head_content": npm_lock_json({"lodash": "4.17.21"}),
+                },
             ],
             FakeGitHubClient().checks,
             alerts,
@@ -1618,7 +1644,14 @@ class PrecheckPatchNamesStayOutOfUpdatesTests(unittest.TestCase):
         )
         eligible, reason, _ = sweep.evaluate_pull_request(
             details,
-            [{"filename": "package-lock.json", "patch": ORDINARY_LODASH_HUNK}],
+            [
+                {
+                    "filename": "package-lock.json",
+                    "patch": ORDINARY_LODASH_HUNK,
+                    "base_content": npm_lock_json({"lodash": "4.17.20"}),
+                    "head_content": npm_lock_json({"lodash": "4.17.21"}),
+                }
+            ],
             FakeGitHubClient().checks,
             [],
             config,
@@ -1626,6 +1659,67 @@ class PrecheckPatchNamesStayOutOfUpdatesTests(unittest.TestCase):
         )
         self.assertFalse(eligible)
         self.assertIn("Could not identify the packages", reason)
+
+
+PARTIAL_HUNK_PATCH = """@@ -8,7 +8,7 @@
+     "node_modules/foo": {
+-      "version": "1.0.0",
++      "version": "1.0.1",
+     },
+@@ -40,6 +40,6 @@
+-      "version": "9.0.0",
++      "version": "9.0.2",
+       "resolved": "https://registry.npmjs.org/jsonwebtoken/-/jsonwebtoken-9.0.2.tgz"
+"""
+
+
+class LockfileContentsSourceOfTruthTests(unittest.TestCase):
+    def test_partial_hunk_unidentified_sensitive_package_is_held(self) -> None:
+        names, incomplete = sweep.packages_from_npm_lock_patch(PARTIAL_HUNK_PATCH)
+        self.assertEqual(names, ["foo"])
+        self.assertTrue(incomplete)
+
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="B",
+            required_checks=["CI"],
+        )
+        details = eligible_details(
+            title="Bump foo from 1.0.0 to 1.0.1",
+            body="Bumps foo from 1.0.0 to 1.0.1.",
+            commits=[
+                {
+                    "sha": "abc123",
+                    "author": {"login": "dependabot[bot]"},
+                    "committer": {"login": "web-flow"},
+                    "commit": {"message": "Bump foo from 1.0.0 to 1.0.1"},
+                }
+            ],
+        )
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            details,
+            [
+                {
+                    "filename": "package-lock.json",
+                    "patch": PARTIAL_HUNK_PATCH,
+                    "base_content": npm_lock_json(
+                        {"foo": "1.0.0", "jsonwebtoken": "9.0.0"}
+                    ),
+                    "head_content": npm_lock_json(
+                        {"foo": "1.0.1", "jsonwebtoken": "9.0.2"}
+                    ),
+                }
+            ],
+            FakeGitHubClient().checks,
+            [],
+            config,
+            "main",
+        )
+        self.assertFalse(eligible)
+        self.assertIn("jsonwebtoken", reason)
+        source = (ROOT / "scripts/dependabot_sweep.py").read_text(encoding="utf-8")
+        self.assertIn("Accept: application/vnd.github.raw", source)
+        self.assertIn("git/blobs/", source)
 
 
 if __name__ == "__main__":
