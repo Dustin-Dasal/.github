@@ -19,6 +19,7 @@ REQUIRED_INPUTS = {
     "max_merges",
     "dry_run",
     "block_major_version_bump_to",
+    "extra_sensitive_packages",
 }
 
 
@@ -82,6 +83,20 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
         raise ValidationError("tier must be a required input.")
     if inputs["required_checks"].get("required") is not True:
         raise ValidationError("required_checks must be a required input.")
+    if inputs["dry_run"].get("default") is not True:
+        raise ValidationError("dry_run must default to true so an omitted input cannot enable live merges.")
+    secrets = workflow_call.get("secrets") or {}
+    merge_token = secrets.get("merge_token") or {}
+    if not isinstance(merge_token, dict):
+        raise ValidationError(f"{path} must declare optional workflow_call secret merge_token.")
+    if merge_token.get("required") is True:
+        raise ValidationError("merge_token must stay optional so dry-run callers can omit it.")
+    for secret_name in ("app_client_id", "app_private_key"):
+        secret = secrets.get(secret_name) or {}
+        if not isinstance(secret, dict):
+            raise ValidationError(f"{path} must declare optional workflow_call secret {secret_name}.")
+        if secret.get("required") is True:
+            raise ValidationError(f"{secret_name} must stay optional so dry-run callers can omit it.")
     outputs = workflow_call.get("outputs") or {}
     merged_count = outputs.get("merged_count") or {}
     if not isinstance(merged_count, dict):
@@ -110,8 +125,8 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
         raise ValidationError(f"{path} must define the sweep job.")
     if "deploy" in jobs:
         raise ValidationError(f"{path} must not define a deploy job.")
-    if jobs["sweep"].get("timeout-minutes") != 10:
-        raise ValidationError("sweep must set timeout-minutes: 10.")
+    if jobs["sweep"].get("timeout-minutes") != 50:
+        raise ValidationError("sweep must set timeout-minutes: 50 so a late live run can wait into the merge window.")
     sweep_permissions = (jobs["sweep"].get("permissions")) or data.get("permissions") or {}
     for needed, level in (
         ("contents", "write"),
@@ -134,6 +149,41 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
             raise ValidationError(f"{path} must not request actions permission.")
     if "gh workflow run" in text:
         raise ValidationError(f"{path} must not dispatch workflows.")
+    if "secrets.merge_token" not in text:
+        raise ValidationError(f"{path} must use secrets.merge_token for live merges.")
+    if "MERGE_TOKEN:" not in text:
+        raise ValidationError(f"{path} must pass MERGE_TOKEN into the sweep step.")
+    if "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e" not in text:
+        raise ValidationError(
+            f"{path} must mint GitHub App tokens with a SHA-pinned create-github-app-token action."
+        )
+    if "!inputs.dry_run && steps.app-creds.outputs.present" not in text:
+        raise ValidationError(f"{path} must skip App token minting during dry-run.")
+    if "if: ${{ !inputs.dry_run }}" not in text:
+        raise ValidationError(f"{path} must skip App credential detection during dry-run.")
+    if "client-id:" not in text:
+        raise ValidationError(f"{path} must mint App tokens with the client-id input.")
+    if re.search(r"^\s*app-id:", text, re.MULTILINE):
+        raise ValidationError(f"{path} must not use the deprecated app-id input.")
+    mint_block = text.split("Mint a GitHub App installation token", 1)[-1].split(
+        "Sweep eligible Dependabot pull requests", 1
+    )[0]
+    if re.search(r"^\s*owner:", mint_block, re.MULTILINE) or re.search(
+        r"^\s*repositories:", mint_block, re.MULTILINE
+    ):
+        raise ValidationError(
+            f"{path} must leave owner and repositories unset so the minted token stays scoped to the caller repository."
+        )
+    if "!inputs.dry_run && (steps.app-token.outputs.token || secrets.merge_token) || ''" not in text:
+        raise ValidationError(f"{path} must pass an empty MERGE_TOKEN during dry-run.")
+    if "!inputs.dry_run && (steps.app-token.outputs.app-slug" not in text:
+        raise ValidationError(f"{path} must pass an empty MERGE_ACTOR during dry-run.")
+    if "inputs.dry_run && '' ||" in text:
+        raise ValidationError(
+            f"{path} must not use a falsy empty-string dry-run expression for merge credentials."
+        )
+    if "GH_TOKEN: ${{ github.token }}" not in text:
+        raise ValidationError(f"{path} must use the workflow token for gh reads.")
 
 
 def validate_ci(path: Path, text: str) -> None:
