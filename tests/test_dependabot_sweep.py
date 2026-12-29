@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import sys
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -349,10 +349,29 @@ class AuthorAndDraftGateTests(unittest.TestCase):
         self.assertIn("draft", reason)
 
 
+LIVE_MERGE_TOKEN = "live-merge-token-not-github"
+WORKFLOW_GITHUB_TOKEN = "github-actions-workflow-token"
+
+
+def live_config(**overrides) -> sweep.SweepConfig:
+    values = {
+        "repo": "Dustin-Dasal/example",
+        "tier": "B",
+        "required_checks": ["CI"],
+        "now": ct(2026, 12, 23, 14, 30),
+        "merge_token": LIVE_MERGE_TOKEN,
+        "github_token": WORKFLOW_GITHUB_TOKEN,
+    }
+    values.update(overrides)
+    return sweep.SweepConfig(**values)
+
+
 class FakeGitHubClient:
     def __init__(self) -> None:
         self.labeled: list[int] = []
         self.merged: list[tuple[int, str]] = []
+        self.updated: list[tuple[int, str]] = []
+        self.comments: list[str] = []
         self.dispatched: list[str] = []
         self.details = eligible_details()
         self.files = ["requirements.txt"]
@@ -398,6 +417,9 @@ class FakeGitHubClient:
 
     def merge_pr(self, number: int, head_sha: str) -> None:
         self.merged.append((number, head_sha))
+
+    def update_pr_branch(self, number: int, head_sha: str) -> None:
+        self.updated.append((number, head_sha))
 
     def dispatch_workflow(self, workflow: str) -> None:
         self.dispatched.append(workflow)
@@ -543,12 +565,7 @@ class Round1DeployDispatchTests(unittest.TestCase):
 
     def test_item5_successful_merge_does_not_dispatch_from_sweep(self) -> None:
         client = FakeGitHubClient()
-        config = sweep.SweepConfig(
-            repo="Dustin-Dasal/example",
-            tier="B",
-            required_checks=["CI"],
-            now=ct(2026, 12, 23, 14, 30),
-        )
+        config = live_config()
         outcome = sweep.run_sweep(config, client)  # type: ignore[arg-type]
         self.assertEqual(outcome.merged, [12])
         self.assertEqual(client.dispatched, [])
@@ -629,12 +646,7 @@ class Round1TimeWindowRecheckTests(unittest.TestCase):
             ]
         )
         client = FakeGitHubClient()
-        config = sweep.SweepConfig(
-            repo="Dustin-Dasal/example",
-            tier="B",
-            required_checks=["CI"],
-            clock=lambda: next(times),
-        )
+        config = live_config(now=None, clock=lambda: next(times))
         outcome = sweep.run_sweep(config, client)  # type: ignore[arg-type]
         self.assertEqual(outcome.merged, [])
         self.assertEqual(client.merged, [])
@@ -647,12 +659,7 @@ class Round1LiveCustomerTierTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("tier A", reason)
             outcome = sweep.run_sweep(
-                sweep.SweepConfig(
-                    repo=repo,
-                    tier="B",
-                    required_checks=["CI"],
-                    now=ct(2026, 12, 23, 14, 30),
-                ),
+                live_config(repo=repo, tier="B"),
                 FakeGitHubClient(),  # type: ignore[arg-type]
             )
             self.assertEqual(outcome.exit_code, 1)
@@ -685,7 +692,7 @@ class Round1WorkflowHardeningTests(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
             encoding="utf-8"
         )
-        self.assertEqual(workflow.count("timeout-minutes: 10"), 1)
+        self.assertEqual(workflow.count("timeout-minutes: 50"), 1)
         self.assertIn("cancel-in-progress: false", workflow)
         self.assertIn("concurrency:", workflow)
         source = (ROOT / "scripts/dependabot_sweep.py").read_text(encoding="utf-8")
@@ -880,6 +887,295 @@ class WorkflowYamlValidationTests(unittest.TestCase):
         self.assertNotIn("deploy_dispatch", inputs)
         self.assertIn("tier", inputs)
         self.assertIn("required_checks", inputs)
+
+
+class Item1LiveMergeTokenTests(unittest.TestCase):
+    def test_item1_live_merge_requires_workflow_triggering_token(self) -> None:
+        client = FakeGitHubClient()
+        missing = sweep.run_sweep(
+            live_config(merge_token="", github_token=WORKFLOW_GITHUB_TOKEN),
+            client,  # type: ignore[arg-type]
+        )
+        self.assertEqual(missing.exit_code, 1)
+        self.assertEqual(client.merged, [])
+        self.assertEqual(missing.merged, [])
+
+        reused = FakeGitHubClient()
+        same_token = sweep.run_sweep(
+            live_config(
+                merge_token=WORKFLOW_GITHUB_TOKEN,
+                github_token=WORKFLOW_GITHUB_TOKEN,
+            ),
+            reused,  # type: ignore[arg-type]
+        )
+        self.assertEqual(same_token.exit_code, 1)
+        self.assertEqual(reused.merged, [])
+
+        workflow = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("secrets.merge_token", workflow)
+        self.assertIn("MERGE_TOKEN:", workflow)
+        self.assertIn("required: false", workflow)
+
+    def test_item1_dry_run_does_not_require_merge_token(self) -> None:
+        client = FakeGitHubClient()
+        outcome = sweep.run_sweep(
+            sweep.SweepConfig(
+                repo="Dustin-Dasal/example",
+                tier="B",
+                required_checks=["CI"],
+                dry_run=True,
+                now=ct(2026, 12, 23, 14, 30),
+            ),
+            client,  # type: ignore[arg-type]
+        )
+        self.assertEqual(outcome.exit_code, 0)
+        self.assertEqual(outcome.would_merge, [12])
+        self.assertEqual(client.merged, [])
+
+
+class Item2LateScheduleWindowTests(unittest.TestCase):
+    def test_item2_late_live_run_waits_into_merge_window(self) -> None:
+        current = {"now": ct(2026, 12, 23, 14, 55)}
+        slept: list[float] = []
+
+        def clock() -> datetime:
+            return current["now"]
+
+        def sleeper(seconds: float) -> None:
+            slept.append(seconds)
+            current["now"] = current["now"] + timedelta(seconds=seconds)
+
+        client = FakeGitHubClient()
+        outcome = sweep.run_sweep(
+            live_config(now=None, clock=clock, sleeper=sleeper),
+            client,  # type: ignore[arg-type]
+        )
+        self.assertEqual(len(slept), 1)
+        self.assertGreaterEqual(slept[0], 25 * 60)
+        self.assertLessEqual(slept[0], 35 * 60)
+        self.assertTrue(sweep.is_within_merge_window(current["now"]))
+        self.assertEqual(outcome.merged, [12])
+        self.assertEqual(client.merged, [(12, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")])
+
+    def test_item2_does_not_wait_or_merge_overnight(self) -> None:
+        slept: list[float] = []
+        client = FakeGitHubClient()
+        outcome = sweep.run_sweep(
+            live_config(
+                now=ct(2026, 12, 23, 23, 10),
+                sleeper=lambda seconds: slept.append(seconds),
+            ),
+            client,  # type: ignore[arg-type]
+        )
+        self.assertEqual(slept, [])
+        self.assertEqual(outcome.merged, [])
+        self.assertEqual(client.merged, [])
+        self.assertFalse(sweep.is_within_merge_window(ct(2026, 12, 23, 23, 10)))
+        self.assertIsNone(sweep.seconds_until_merge_window(ct(2026, 12, 23, 4, 40)))
+        self.assertIsNone(sweep.seconds_until_merge_window(ct(2026, 12, 23, 22, 51)))
+
+
+class Item3BehindMainUpdateTests(unittest.TestCase):
+    def _behind_client(self) -> FakeGitHubClient:
+        client = FakeGitHubClient()
+        client.details = eligible_details(mergeStateStatus="BEHIND")
+        return client
+
+    def test_item3_behind_main_pr_requests_update_without_merging(self) -> None:
+        client = self._behind_client()
+        outcome = sweep.run_sweep(live_config(), client)  # type: ignore[arg-type]
+        self.assertEqual(outcome.merged, [])
+        self.assertEqual(client.merged, [])
+        self.assertEqual(outcome.updated, [12])
+        self.assertEqual(
+            client.updated,
+            [(12, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")],
+        )
+
+        dry_client = self._behind_client()
+        dry_outcome = sweep.run_sweep(
+            live_config(dry_run=True, merge_token="", github_token=""),
+            dry_client,  # type: ignore[arg-type]
+        )
+        self.assertEqual(dry_outcome.would_update, [12])
+        self.assertEqual(dry_client.updated, [])
+        self.assertEqual(dry_client.merged, [])
+
+    def test_item3_does_not_repeat_update_while_ci_pending(self) -> None:
+        client = self._behind_client()
+        client.details = eligible_details(
+            mergeStateStatus="BEHIND",
+            commits=[
+                trusted_commit(),
+                {
+                    "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "author": {"login": "ddasal"},
+                    "committer": {"login": "web-flow"},
+                    "parents": [
+                        {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                        {"sha": "cccccccccccccccccccccccccccccccccccccccc"},
+                    ],
+                    "commit": {
+                        "message": "Merge branch 'main' into dependabot/pip/requests"
+                    },
+                },
+            ],
+            headRefOid="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        )
+        client.checks = [
+            sweep.CheckResult(
+                name="CI",
+                sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                conclusion="pending",
+                completed=False,
+                source="check-run",
+            )
+        ]
+        outcome = sweep.run_sweep(live_config(), client)  # type: ignore[arg-type]
+        self.assertEqual(client.updated, [])
+        self.assertEqual(client.merged, [])
+        self.assertEqual(outcome.updated, [])
+        self.assertEqual(outcome.merged, [])
+
+    def test_item3_never_merges_until_ci_passes_on_new_head(self) -> None:
+        client = FakeGitHubClient()
+        new_head = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        client.details = eligible_details(
+            mergeStateStatus="CLEAN",
+            headRefOid=new_head,
+            commits=[
+                trusted_commit(),
+                {
+                    "sha": new_head,
+                    "author": {"login": "ddasal"},
+                    "committer": {"login": "web-flow"},
+                    "parents": [
+                        {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                        {"sha": "cccccccccccccccccccccccccccccccccccccccc"},
+                    ],
+                    "commit": {
+                        "message": "Merge branch 'main' into dependabot/pip/requests"
+                    },
+                },
+            ],
+        )
+        client.checks = [
+            sweep.CheckResult(
+                name="CI",
+                sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                conclusion="SUCCESS",
+                completed=True,
+                source="check-run",
+            )
+        ]
+        outcome = sweep.run_sweep(live_config(), client)  # type: ignore[arg-type]
+        self.assertEqual(outcome.merged, [])
+        self.assertEqual(client.merged, [])
+        self.assertTrue(any("missing" in reason for _number, reason in outcome.skipped))
+
+        client.checks = [
+            sweep.CheckResult(
+                name="CI",
+                sha=new_head,
+                conclusion="SUCCESS",
+                completed=True,
+                source="check-run",
+            )
+        ]
+        trusted, reason = sweep.commits_are_trusted(client.details["commits"])
+        self.assertTrue(trusted, reason)
+        merged = sweep.run_sweep(live_config(), client)  # type: ignore[arg-type]
+        self.assertEqual(merged.merged, [12])
+
+
+class Item4SensitiveDependencyHoldTests(unittest.TestCase):
+    def test_item4_holds_sensitive_dependency_updates(self) -> None:
+        self.assertTrue(sweep.package_is_sensitive("stripe"))
+        self.assertTrue(sweep.package_is_sensitive("@stripe/stripe-js"))
+        self.assertTrue(sweep.package_is_sensitive("twilio"))
+        self.assertTrue(sweep.package_is_sensitive("jsonwebtoken"))
+        self.assertTrue(sweep.package_is_sensitive("express-session"))
+        self.assertTrue(sweep.package_is_sensitive("django-allauth"))
+        self.assertTrue(sweep.package_is_sensitive("nodemailer"))
+        self.assertTrue(sweep.package_is_sensitive("@noble/hashes"))
+        self.assertFalse(sweep.package_is_sensitive("requests"))
+        self.assertFalse(sweep.package_is_sensitive("lodash"))
+
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="B",
+            required_checks=["CI"],
+        )
+        details = eligible_details(
+            title="Bump stripe from 14.0.0 to 14.1.0",
+            body="Bumps [stripe](https://github.com/stripe/stripe-node) from 14.0.0 to 14.1.0.",
+        )
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            details, ["package.json", "package-lock.json"], FakeGitHubClient().checks, [], config, "main"
+        )
+        self.assertFalse(eligible)
+        self.assertIn("sensitive", reason)
+        self.assertIn("stripe", reason)
+
+    def test_item4_caller_can_extend_sensitive_packages(self) -> None:
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="B",
+            required_checks=["CI"],
+            extra_sensitive_packages="left-pad, internal-sdk",
+        )
+        details = eligible_details(
+            title="Bump left-pad from 1.2.0 to 1.3.0",
+            body="Bumps left-pad from 1.2.0 to 1.3.0.",
+        )
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            details, ["package.json"], FakeGitHubClient().checks, [], config, "main"
+        )
+        self.assertFalse(eligible)
+        self.assertIn("left-pad", reason)
+        self.assertTrue(sweep.package_is_sensitive("internal-sdk", ["internal-sdk"]))
+
+
+class Item5DryRunDefaultTests(unittest.TestCase):
+    def test_item5_reusable_workflow_dry_run_defaults_true(self) -> None:
+        path = ROOT / ".github/workflows/dependabot-sweep-reusable.yml"
+        data = validate_workflows.load_workflow(path)
+        trigger = validate_workflows.workflow_trigger(data)
+        inputs = ((trigger.get("workflow_call") or {}).get("inputs")) or {}
+        self.assertIs(inputs["dry_run"].get("default"), True)
+        self.assertTrue(sweep.parse_dry_run_flag(None))
+        self.assertFalse(sweep.parse_dry_run_flag(False))
+
+    def test_dry_run_performs_no_writes(self) -> None:
+        client = FakeGitHubClient()
+        client.details = eligible_details(mergeStateStatus="BEHIND")
+        outcome = sweep.run_sweep(
+            sweep.SweepConfig(
+                repo="Dustin-Dasal/example",
+                tier="B",
+                required_checks=["CI"],
+                dry_run=True,
+                now=ct(2026, 12, 23, 2, 5),
+            ),
+            client,  # type: ignore[arg-type]
+        )
+        self.assertEqual(client.labeled, [])
+        self.assertEqual(client.merged, [])
+        self.assertEqual(client.updated, [])
+        self.assertEqual(client.comments, [])
+        self.assertEqual(client.dispatched, [])
+        self.assertEqual(outcome.labeled, [])
+        self.assertEqual(outcome.merged, [])
+        self.assertEqual(outcome.updated, [])
+        source = (ROOT / "scripts/dependabot_sweep.py").read_text(encoding="utf-8")
+        self.assertNotIn("gh workflow run", source)
+        workflow = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn("gh workflow run", workflow)
+        self.assertIn("inputs.dry_run && github.token", workflow)
 
 
 if __name__ == "__main__":

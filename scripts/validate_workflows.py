@@ -19,6 +19,7 @@ REQUIRED_INPUTS = {
     "max_merges",
     "dry_run",
     "block_major_version_bump_to",
+    "extra_sensitive_packages",
 }
 
 
@@ -82,6 +83,14 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
         raise ValidationError("tier must be a required input.")
     if inputs["required_checks"].get("required") is not True:
         raise ValidationError("required_checks must be a required input.")
+    if inputs["dry_run"].get("default") is not True:
+        raise ValidationError("dry_run must default to true so an omitted input cannot enable live merges.")
+    secrets = workflow_call.get("secrets") or {}
+    merge_token = secrets.get("merge_token") or {}
+    if not isinstance(merge_token, dict):
+        raise ValidationError(f"{path} must declare optional workflow_call secret merge_token.")
+    if merge_token.get("required") is True:
+        raise ValidationError("merge_token must stay optional so dry-run callers can omit it.")
     outputs = workflow_call.get("outputs") or {}
     merged_count = outputs.get("merged_count") or {}
     if not isinstance(merged_count, dict):
@@ -110,8 +119,8 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
         raise ValidationError(f"{path} must define the sweep job.")
     if "deploy" in jobs:
         raise ValidationError(f"{path} must not define a deploy job.")
-    if jobs["sweep"].get("timeout-minutes") != 10:
-        raise ValidationError("sweep must set timeout-minutes: 10.")
+    if jobs["sweep"].get("timeout-minutes") != 50:
+        raise ValidationError("sweep must set timeout-minutes: 50 so a late live run can wait into the merge window.")
     sweep_permissions = (jobs["sweep"].get("permissions")) or data.get("permissions") or {}
     for needed, level in (
         ("contents", "write"),
@@ -134,6 +143,10 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
             raise ValidationError(f"{path} must not request actions permission.")
     if "gh workflow run" in text:
         raise ValidationError(f"{path} must not dispatch workflows.")
+    if "secrets.merge_token" not in text:
+        raise ValidationError(f"{path} must use secrets.merge_token for live merges.")
+    if "MERGE_TOKEN:" not in text:
+        raise ValidationError(f"{path} must pass MERGE_TOKEN into the sweep step.")
 
 
 def validate_ci(path: Path, text: str) -> None:

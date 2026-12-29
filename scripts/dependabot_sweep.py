@@ -9,8 +9,9 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Iterable, Sequence
 from zoneinfo import ZoneInfo
 
@@ -23,6 +24,11 @@ WINDOW_START_HOUR = 6
 WINDOW_END_HOUR = 23
 WINDOW_START_MINUTE = 20
 WINDOW_END_MINUTE = 50
+MAX_WINDOW_WAIT_SECONDS = 35 * 60
+UPDATE_BRANCH_MERGE_RE = re.compile(
+    r"^Merge branch ['\"]?main['\"]? into .+",
+    re.IGNORECASE,
+)
 TIER_A_ONLY_REPOS = frozenset(
     {
         "dustin-dasal/axiaos",
@@ -65,6 +71,60 @@ BLOCKED_PATH_SUBSTRINGS = (
     "checkout",
     "consent",
     "secret",
+)
+SENSITIVE_PACKAGE_MARKERS = (
+    "auth",
+    "oauth",
+    "session",
+    "passport",
+    "jwt",
+    "crypto",
+    "bcrypt",
+    "argon",
+    "secret",
+    "stripe",
+    "paypal",
+    "braintree",
+    "payment",
+    "billing",
+    "twilio",
+    "sendgrid",
+    "resend",
+    "nodemailer",
+    "mailgun",
+    "postmark",
+    "smtp",
+    "sms",
+    "consent",
+)
+KNOWN_SENSITIVE_PACKAGES = frozenset(
+    {
+        "@auth/core",
+        "@noble/curves",
+        "@noble/hashes",
+        "@sendgrid/mail",
+        "@stripe/stripe-js",
+        "argon2",
+        "bcrypt",
+        "cookie-session",
+        "cryptography",
+        "django-allauth",
+        "express-session",
+        "iron-session",
+        "jose",
+        "jsonwebtoken",
+        "lucia",
+        "next-auth",
+        "nodemailer",
+        "passport",
+        "pycryptodome",
+        "pyjwt",
+        "pynacl",
+        "resend",
+        "sendgrid",
+        "stripe",
+        "twilio",
+    }
 )
 
 VERSION_TOKEN = r"v?\d+(?:\.\d+)*(?:[A-Za-z0-9.+_-]*)"
@@ -134,8 +194,12 @@ class SweepConfig:
     max_merges: int = 1
     dry_run: bool = False
     block_major_version_bump_to: str = ""
+    extra_sensitive_packages: str = ""
+    merge_token: str = ""
+    github_token: str = ""
     now: datetime | None = None
     clock: Callable[[], datetime | None] | None = None
+    sleeper: Callable[[float], None] | None = None
 
 
 @dataclass
@@ -144,6 +208,8 @@ class SweepOutcome:
     skipped: list[tuple[int, str]] = field(default_factory=list)
     would_merge: list[int] = field(default_factory=list)
     labeled: list[int] = field(default_factory=list)
+    updated: list[int] = field(default_factory=list)
+    would_update: list[int] = field(default_factory=list)
     exit_code: int = 0
 
 
@@ -187,6 +253,69 @@ def is_within_merge_window(now: datetime | None = None) -> bool:
     if current.minute < WINDOW_START_MINUTE or current.minute > WINDOW_END_MINUTE:
         return False
     return True
+
+
+def next_merge_window_open(now: datetime | None = None) -> datetime | None:
+    current = now_in_chicago(now)
+    if is_within_merge_window(current):
+        return current
+    candidate = current.replace(second=0, microsecond=0)
+    if current.minute < WINDOW_START_MINUTE:
+        candidate = candidate.replace(minute=WINDOW_START_MINUTE)
+    else:
+        candidate = (candidate.replace(minute=WINDOW_START_MINUTE) + timedelta(hours=1))
+    if candidate <= current:
+        candidate = candidate + timedelta(hours=1)
+    if candidate.hour < WINDOW_START_HOUR or candidate.hour >= WINDOW_END_HOUR:
+        return None
+    if candidate.date() != current.date() and current.hour >= WINDOW_END_HOUR:
+        return None
+    return candidate
+
+
+def seconds_until_merge_window(
+    now: datetime | None = None,
+    max_wait_seconds: int = MAX_WINDOW_WAIT_SECONDS,
+) -> int | None:
+    current = now_in_chicago(now)
+    if is_within_merge_window(current):
+        return 0
+    opening = next_merge_window_open(current)
+    if opening is None:
+        return None
+    wait_seconds = int((opening - current).total_seconds())
+    if wait_seconds < 0:
+        return 0
+    if wait_seconds > max_wait_seconds:
+        return None
+    return wait_seconds
+
+
+def parse_dry_run_flag(cli_value: bool | None = None) -> bool:
+    if cli_value is not None:
+        return bool(cli_value)
+    raw = os.environ.get("DRY_RUN")
+    if raw is None or str(raw).strip() == "":
+        return True
+    return str(raw).strip().lower() not in {"0", "false", "no"}
+
+
+def live_merge_token_problem(merge_token: str, github_token: str) -> str | None:
+    token = (merge_token or "").strip()
+    workflow_token = (github_token or "").strip()
+    if not token:
+        return (
+            "Live merges need merge_token, a GitHub App installation token or "
+            "personal access token that can trigger push workflows. The default "
+            "GITHUB_TOKEN cannot start shopboard-cf CI and deploy after a merge. "
+            "Refusing to merge."
+        )
+    if workflow_token and token == workflow_token:
+        return (
+            "merge_token matches GITHUB_TOKEN. A merge made with GITHUB_TOKEN "
+            "does not trigger push-to-main CI. Refusing to merge."
+        )
+    return None
 
 
 def time_window_decision(
@@ -405,6 +534,43 @@ def blocked_paths(paths: Iterable[str]) -> list[str]:
     return [path for path in paths if path_is_blocked(path)]
 
 
+def package_tokens(name: str) -> list[str]:
+    return [token for token in re.split(r"[^a-z0-9]+", normalize_package(name)) if token]
+
+
+def package_is_sensitive(name: str, extra_markers: Sequence[str] = ()) -> bool:
+    normalized = normalize_package(name)
+    if not normalized:
+        return False
+    if normalized in KNOWN_SENSITIVE_PACKAGES:
+        return True
+    tokens = set(package_tokens(normalized))
+    markers = [normalize_package(marker) for marker in (*SENSITIVE_PACKAGE_MARKERS, *extra_markers)]
+    for marker in markers:
+        if not marker:
+            continue
+        if marker == normalized or marker in tokens:
+            return True
+        if len(marker) >= 4 and marker in normalized:
+            return True
+    return False
+
+
+def sensitive_updates(
+    updates: Sequence[PackageUpdate], extra_markers: Sequence[str] = ()
+) -> list[str]:
+    held: list[str] = []
+    seen: set[str] = set()
+    for update in updates:
+        key = normalize_package(update.package)
+        if key in seen:
+            continue
+        if package_is_sensitive(update.package, extra_markers):
+            held.append(update.package)
+            seen.add(key)
+    return held
+
+
 def is_dependabot_author(login: str | None) -> bool:
     return (login or "").strip() == DEPENDABOT_PR_AUTHOR
 
@@ -416,21 +582,51 @@ def commit_login(commit: dict[str, Any], field: str) -> str:
     return ""
 
 
+def commit_message(commit: dict[str, Any]) -> str:
+    nested = commit.get("commit") or {}
+    return str(
+        commit.get("messageHeadline")
+        or nested.get("message")
+        or commit.get("message")
+        or ""
+    )
+
+
+def commit_parent_count(commit: dict[str, Any]) -> int:
+    parents = commit.get("parents") or []
+    if isinstance(parents, list):
+        return len(parents)
+    return 0
+
+
+def is_base_update_merge_commit(commit: dict[str, Any]) -> bool:
+    if commit_parent_count(commit) != 2:
+        return False
+    first_line = commit_message(commit).splitlines()[0] if commit_message(commit) else ""
+    return bool(UPDATE_BRANCH_MERGE_RE.match(first_line.strip()))
+
+
 def commits_are_trusted(commits: Sequence[dict[str, Any]]) -> tuple[bool, str]:
     if not commits:
         return False, "The pull request commit list is empty."
+    saw_dependabot_commit = False
     for commit in commits:
         sha = str(commit.get("sha") or commit.get("oid") or "unknown")
         author = commit_login(commit, "author")
         committer = commit_login(commit, "committer")
+        if is_base_update_merge_commit(commit):
+            continue
         if author not in TRUSTED_COMMIT_AUTHORS or committer not in TRUSTED_COMMIT_COMMITTERS:
             return False, (
                 f"Commit {sha} is authored by {author or 'unknown'!r} and committed by "
                 f"{committer or 'unknown'!r}; every commit must be authored by dependabot[bot] "
                 "and committed by dependabot[bot] or web-flow."
             )
+        saw_dependabot_commit = True
+    if not saw_dependabot_commit:
+        return False, "The pull request has no trusted Dependabot commit."
     return True, (
-        "Every commit is authored by dependabot[bot] and committed by "
+        "Every non-merge commit is authored by dependabot[bot] and committed by "
         "dependabot[bot] or web-flow."
     )
 
@@ -590,6 +786,27 @@ def merge_state_allows_merge(mergeable: str, merge_state_status: str) -> tuple[b
     if state_value != "CLEAN":
         return False, f"mergeStateStatus is {state_value or 'UNKNOWN'}, not CLEAN."
     return True, f"mergeable={mergeable_value}, mergeStateStatus={state_value}."
+
+
+def merge_state_is_behind(mergeable: str, merge_state_status: str) -> bool:
+    mergeable_value = (mergeable or "").upper()
+    state_value = (merge_state_status or "").upper()
+    return mergeable_value in {"MERGEABLE", "UNKNOWN", ""} and state_value == "BEHIND"
+
+
+def latest_commit_is_pending_base_update(
+    commits: Sequence[dict[str, Any]],
+    checks: Sequence[CheckResult],
+    head_sha: str,
+    required_checks: Sequence[str],
+) -> bool:
+    if not commits:
+        return False
+    latest = commits[-1]
+    if not is_base_update_merge_commit(latest):
+        return False
+    checks_ok, _reason = required_checks_are_green(required_checks, checks, head_sha)
+    return not checks_ok
 
 
 def build_merge_command(pr_number: int, head_sha: str) -> list[str]:
@@ -876,6 +1093,19 @@ class GitHubClient:
         command.extend(["--repo", self.repo])
         self.run(command)
 
+    def update_pr_branch(self, number: int, head_sha: str) -> None:
+        self.run(
+            [
+                "gh",
+                "api",
+                "--method",
+                "PUT",
+                f"repos/{self.repo}/pulls/{number}/update-branch",
+                "-f",
+                f"expected_head_sha={head_sha}",
+            ]
+        )
+
 
 def commit_messages_from_pr(details: dict[str, Any]) -> list[str]:
     messages: list[str] = []
@@ -901,6 +1131,7 @@ def evaluate_pull_request(
     alerts: Sequence[dict[str, Any]],
     config: SweepConfig,
     default_branch: str,
+    allow_behind: bool = False,
 ) -> tuple[bool, str, bool]:
     number = int(details["number"])
     author = ((details.get("author") or {}).get("login")) or ""
@@ -950,16 +1181,27 @@ def evaluate_pull_request(
         extra = "" if len(denied) <= 8 else f" (+{len(denied) - 8} more)"
         return False, f"PR #{number} touches blocked paths: {shown}{extra}.", False
 
+    held = sensitive_updates(updates, parse_csv(config.extra_sensitive_packages))
+    if held:
+        names = ", ".join(held)
+        return False, (
+            f"PR #{number} updates sensitive dependencies that need human review: {names}."
+        ), False
+
     allowed, tier_reason = tier_allows_updates(config.tier, updates, alerts)
     if not allowed:
         return False, f"PR #{number} skipped: {tier_reason}", False
 
-    mergeable_ok, mergeable_reason = merge_state_allows_merge(
-        str(details.get("mergeable") or ""),
-        str(details.get("mergeStateStatus") or ""),
-    )
-    if not mergeable_ok:
-        return False, f"PR #{number} skipped: {mergeable_reason}", False
+    mergeable_value = str(details.get("mergeable") or "")
+    merge_state = str(details.get("mergeStateStatus") or "")
+    behind = merge_state_is_behind(mergeable_value, merge_state)
+    if not (allow_behind and behind):
+        mergeable_ok, mergeable_reason = merge_state_allows_merge(
+            mergeable_value,
+            merge_state,
+        )
+        if not mergeable_ok:
+            return False, f"PR #{number} skipped: {mergeable_reason}", False
 
     head_sha = str(details.get("headRefOid") or "")
     checks_ok, checks_reason = required_checks_are_green(
@@ -968,6 +1210,11 @@ def evaluate_pull_request(
     if not checks_ok:
         return False, f"PR #{number} skipped: {checks_reason}", False
 
+    if behind:
+        return True, (
+            f"PR #{number} is otherwise eligible on {head_sha} but is behind main. "
+            f"{tier_reason} {checks_reason}"
+        ), False
     return True, (
         f"PR #{number} passed every gate on {head_sha}. {tier_reason} {checks_reason}"
     ), False
@@ -982,13 +1229,45 @@ def tier_allowed_for_repo(repo: str, tier: str) -> tuple[bool, str]:
     return True, ""
 
 
+def wait_for_merge_window(config: SweepConfig) -> tuple[bool, str]:
+    now = resolve_now(config)
+    proceed, window_message = time_window_decision(now, config.dry_run)
+    if proceed:
+        return True, window_message
+    wait_seconds = seconds_until_merge_window(now)
+    if wait_seconds is None:
+        return False, window_message
+    opening = next_merge_window_open(now)
+    stamp = opening.strftime("%Y-%m-%d %H:%M %Z") if opening else "the next window"
+    log(
+        f"{window_message} Waiting {wait_seconds} second(s) until {stamp} "
+        "so this live run can merge inside the existing window."
+    )
+    sleeper = config.sleeper or time.sleep
+    sleeper(wait_seconds)
+    if config.clock is None and config.now is not None:
+        config.now = now_in_chicago(config.now) + timedelta(seconds=wait_seconds)
+    proceed, window_message = time_window_decision(resolve_now(config), dry_run=False)
+    return proceed, window_message
+
+
 def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepOutcome:
     outcome = SweepOutcome()
-    proceed, window_message = time_window_decision(resolve_now(config), config.dry_run)
-    log(window_message)
-    if not proceed:
-        write_github_output("merged_count", "0")
-        return outcome
+    if config.dry_run:
+        proceed, window_message = time_window_decision(resolve_now(config), dry_run=True)
+        log(window_message)
+    else:
+        token_problem = live_merge_token_problem(config.merge_token, config.github_token)
+        if token_problem:
+            log(token_problem)
+            outcome.exit_code = 1
+            write_github_output("merged_count", "0")
+            return outcome
+        proceed, window_message = wait_for_merge_window(config)
+        log(window_message)
+        if not proceed:
+            write_github_output("merged_count", "0")
+            return outcome
 
     if config.tier.strip().upper() not in {"A", "B"}:
         log(f"tier must be A or B, got {config.tier!r}.")
@@ -1022,6 +1301,7 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
     log(f"Found {len(pull_requests)} open pull request(s) in {config.repo}.")
 
     merges_done = 0
+    updated_this_run: set[int] = set()
     for summary in pull_requests:
         if merges_done >= config.max_merges:
             log(f"Reached max_merges={config.max_merges}. Stopping.")
@@ -1044,7 +1324,7 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
         head_sha = str(details.get("headRefOid") or "")
         checks = gh.checks_for_sha(head_sha) if head_sha else []
         eligible, reason, is_major = evaluate_pull_request(
-            details, files, checks, alerts, config, default_branch
+            details, files, checks, alerts, config, default_branch, allow_behind=True
         )
         if is_major and not config.dry_run:
             gh.add_major_label(number)
@@ -1054,6 +1334,51 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
         if not eligible:
             log(reason)
             outcome.skipped.append((number, reason))
+            continue
+
+        behind = merge_state_is_behind(
+            str(details.get("mergeable") or ""),
+            str(details.get("mergeStateStatus") or ""),
+        )
+        if behind:
+            commits = details.get("commits") or []
+            if number in updated_this_run:
+                reason = (
+                    f"PR #{number} already received a branch update in this sweep. "
+                    "Waiting for CI on the new head."
+                )
+                log(reason)
+                outcome.skipped.append((number, reason))
+                continue
+            if latest_commit_is_pending_base_update(
+                commits, checks, head_sha, config.required_checks
+            ):
+                reason = (
+                    f"PR #{number} already has a main update on {head_sha} and CI "
+                    "has not passed on that head yet. Skipping another update."
+                )
+                log(reason)
+                outcome.skipped.append((number, reason))
+                continue
+            if config.dry_run:
+                log(
+                    f"DRY RUN: would update PR #{number} from main at {head_sha}, "
+                    "but dry_run forbids writes."
+                )
+                outcome.would_update.append(number)
+                continue
+            proceed, window_message = time_window_decision(resolve_now(config), dry_run=False)
+            if not proceed:
+                log(window_message)
+                log(f"Time window closed before updating PR #{number}. Stopping.")
+                break
+            log(
+                f"Updating PR #{number} from main at {head_sha}. "
+                "A later sweep can merge after CI passes on the new head."
+            )
+            gh.update_pr_branch(number, head_sha)
+            updated_this_run.add(number)
+            outcome.updated.append(number)
             continue
 
         command = build_merge_command(number, head_sha)
@@ -1078,10 +1403,14 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
     if config.dry_run:
         log(
             f"Dry run finished. Would merge {len(outcome.would_merge)} pull request(s); "
+            f"would update {len(outcome.would_update)} behind-main pull request(s); "
             "merged none."
         )
     else:
-        log(f"Sweep finished. Merged {len(outcome.merged)} pull request(s).")
+        log(
+            f"Sweep finished. Merged {len(outcome.merged)} pull request(s); "
+            f"updated {len(outcome.updated)} behind-main pull request(s)."
+        )
     write_github_output("merged_count", "0" if config.dry_run else str(len(outcome.merged)))
     return outcome
 
@@ -1100,12 +1429,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dry-run",
+        dest="dry_run",
         action="store_true",
-        default=os.environ.get("DRY_RUN", "false").lower() in {"1", "true", "yes"},
+        default=None,
+    )
+    parser.add_argument(
+        "--no-dry-run",
+        dest="dry_run",
+        action="store_false",
     )
     parser.add_argument(
         "--block-major-version-bump-to",
         default=os.environ.get("BLOCK_MAJOR_VERSION_BUMP_TO", ""),
+    )
+    parser.add_argument(
+        "--extra-sensitive-packages",
+        default=os.environ.get("EXTRA_SENSITIVE_PACKAGES", ""),
     )
     return parser
 
@@ -1120,8 +1459,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         tier=args.tier,
         required_checks=parse_csv(args.required_checks),
         max_merges=args.max_merges,
-        dry_run=bool(args.dry_run),
+        dry_run=parse_dry_run_flag(args.dry_run),
         block_major_version_bump_to=args.block_major_version_bump_to,
+        extra_sensitive_packages=args.extra_sensitive_packages,
+        merge_token=os.environ.get("MERGE_TOKEN", ""),
+        github_token=os.environ.get("GITHUB_TOKEN", "") or os.environ.get("GH_TOKEN", ""),
     )
     try:
         outcome = run_sweep(config)

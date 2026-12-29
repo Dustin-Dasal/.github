@@ -7,6 +7,7 @@
 #       with:
 #         tier: A
 #         required_checks: "CI"
+#         dry_run: true
 #       permissions:
 #         contents: write
 #         pull-requests: write
@@ -14,9 +15,14 @@
 #         checks: read
 #         statuses: read
 #         vulnerability-alerts: read
+#       secrets:
+#         merge_token: ${{ secrets.DEPENDABOT_SWEEP_TOKEN }}
 #
 # Required inputs: tier, required_checks.
-# Optional inputs: max_merges, dry_run, block_major_version_bump_to.
+# Optional inputs: max_merges, dry_run, block_major_version_bump_to,
+# extra_sensitive_packages.
+# Optional secret: merge_token. Live merges refuse to run without it.
+# dry_run defaults to true, so an omitted input cannot enable live merges.
 # Output: merged_count (from jobs.sweep.outputs.merged_count).
 # Callers that want a post-sweep deploy can add a local job with needs: sweep
 # and the actions write permission. This reusable workflow does not request it.
@@ -24,7 +30,8 @@
 # Tier A merges only non-major updates that fix open Dependabot alerts.
 # Tier B also allows non-major minor and patch updates. Semver-major updates
 # are never merged. The job stays inside the America/Chicago window unless
-# dry_run is true.
+# dry_run is true. A live run that starts late may wait up to 35 minutes for
+# the existing :20-:50 window. It never waits into 11 PM-6 AM CT.
 
 name: Dependabot sweep
 
@@ -48,12 +55,21 @@ on:
         description: Log the pull requests that would merge without merging them.
         type: boolean
         required: false
-        default: false
+        default: true
       block_major_version_bump_to:
         description: Optional comma-separated package or version guard, such as 2. or seedlabtools:2.
         type: string
         required: false
         default: ""
+      extra_sensitive_packages:
+        description: Optional comma-separated package names or markers that also need human review.
+        type: string
+        required: false
+        default: ""
+    secrets:
+      merge_token:
+        description: GitHub App or PAT token used for live merges and branch updates so push CI can run.
+        required: false
     outputs:
       merged_count:
         description: Number of Dependabot pull requests merged in this sweep run.
@@ -69,7 +85,7 @@ concurrency:
 jobs:
   sweep:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 50
     permissions:
       contents: write
       pull-requests: write
@@ -117,14 +133,16 @@ jobs:
       - name: Sweep eligible Dependabot pull requests
         id: sweep
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ inputs.dry_run && github.token || secrets.merge_token }}
           GITHUB_TOKEN: ${{ github.token }}
+          MERGE_TOKEN: ${{ secrets.merge_token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           TIER: ${{ inputs.tier }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
           MAX_MERGES: ${{ inputs.max_merges }}
           DRY_RUN: ${{ inputs.dry_run }}
           BLOCK_MAJOR_VERSION_BUMP_TO: ${{ inputs.block_major_version_bump_to }}
+          EXTRA_SENSITIVE_PACKAGES: ${{ inputs.extra_sensitive_packages }}
           TZ: America/Chicago
         run: |
           set -euo pipefail
