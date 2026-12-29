@@ -189,8 +189,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
-          MERGE_TOKEN: ${{ inputs.dry_run && '' || steps.app-token.outputs.token || secrets.merge_token }}
-          MERGE_ACTOR: ${{ inputs.dry_run && '' || (steps.app-token.outputs.app-slug != '' && format('{0}[bot]', steps.app-token.outputs.app-slug) || '') }}
+          MERGE_TOKEN: ${{ !inputs.dry_run && (steps.app-token.outputs.token || secrets.merge_token) || '' }}
+          MERGE_ACTOR: ${{ !inputs.dry_run && (steps.app-token.outputs.app-slug != '' && format('{0}[bot]', steps.app-token.outputs.app-slug) || '') || '' }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           TIER: ${{ inputs.tier }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}

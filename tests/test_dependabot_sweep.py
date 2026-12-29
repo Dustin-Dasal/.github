@@ -1194,7 +1194,7 @@ class Item5DryRunDefaultTests(unittest.TestCase):
         )
         self.assertNotIn("gh workflow run", workflow)
         self.assertIn("GH_TOKEN: ${{ github.token }}", workflow)
-        self.assertIn("inputs.dry_run && ''", workflow)
+        self.assertIn("!inputs.dry_run && (steps.app-token.outputs.token || secrets.merge_token) || ''", workflow)
 
 
 class ReviewFixMergeCommitTrustTests(unittest.TestCase):
@@ -1432,7 +1432,14 @@ class BoardDryRunCredentialIsolationTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("if: ${{ !inputs.dry_run }}", workflow)
-        self.assertIn("MERGE_TOKEN: ${{ inputs.dry_run && ''", workflow)
+        self.assertIn(
+            "MERGE_TOKEN: ${{ !inputs.dry_run && (steps.app-token.outputs.token || secrets.merge_token) || '' }}",
+            workflow,
+        )
+        self.assertIn(
+            "MERGE_ACTOR: ${{ !inputs.dry_run && (steps.app-token.outputs.app-slug",
+            workflow,
+        )
         source = (ROOT / "scripts/dependabot_sweep.py").read_text(encoding="utf-8")
         self.assertIn('env.pop("MERGE_TOKEN", None)', source)
         self.assertIn("Live mode has app_client_id without app_private_key", workflow)
@@ -1467,6 +1474,158 @@ class BoardSplitTokenUseTests(unittest.TestCase):
         )
         self.assertIn("GH_TOKEN: ${{ github.token }}", workflow)
         self.assertNotIn("inputs.dry_run && github.token || steps.app-token.outputs.token", workflow)
+
+
+REALISTIC_JSONWEBTOKEN_HUNK = """@@ -12,7 +12,7 @@
+     "node_modules/jsonwebtoken": {
+       "version": "9.0.0",
+-      "resolved": "https://registry.npmjs.org/jsonwebtoken/-/jsonwebtoken-9.0.0.tgz",
++      "version": "9.0.2",
++      "resolved": "https://registry.npmjs.org/jsonwebtoken/-/jsonwebtoken-9.0.2.tgz",
+       "integrity": "sha512-old"
+     },
+"""
+
+SCOPED_PACKAGE_HUNK = """@@ -20,6 +20,6 @@
+     "node_modules/@noble/hashes": {
+-      "version": "1.3.0",
++      "version": "1.4.0",
+       "resolved": "https://registry.npmjs.org/@noble/hashes/-/hashes-1.4.0.tgz"
+     },
+"""
+
+ORDINARY_LODASH_HUNK = """@@ -8,7 +8,7 @@
+     "node_modules/lodash": {
+-      "version": "4.17.20",
++      "version": "4.17.21",
+       "resolved": "https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz"
+     },
+"""
+
+
+class PrecheckDryRunExpressionTests(unittest.TestCase):
+    def test_precheck_dry_run_merge_token_expression_is_actually_empty(self) -> None:
+        workflow = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "MERGE_TOKEN: ${{ !inputs.dry_run && (steps.app-token.outputs.token || secrets.merge_token) || '' }}",
+            workflow,
+        )
+        self.assertIn(
+            "MERGE_ACTOR: ${{ !inputs.dry_run && (steps.app-token.outputs.app-slug != '' && format('{0}[bot]', steps.app-token.outputs.app-slug) || '') || '' }}",
+            workflow,
+        )
+        self.assertNotIn("inputs.dry_run && '' ||", workflow)
+        path = ROOT / ".github/workflows/dependabot-sweep-reusable.yml"
+        validate_workflows.validate_reusable(
+            path, validate_workflows.load_workflow(path), workflow
+        )
+
+
+class PrecheckLockfilePatchParsingTests(unittest.TestCase):
+    def test_precheck_realistic_package_lock_hunk_and_scoped_package_are_identified(self) -> None:
+        names, incomplete = sweep.packages_from_npm_lock_patch(REALISTIC_JSONWEBTOKEN_HUNK)
+        self.assertFalse(incomplete)
+        self.assertEqual(names, ["jsonwebtoken"])
+        self.assertNotIn("version", names)
+        self.assertNotIn("resolved", names)
+
+        scoped, scoped_incomplete = sweep.packages_from_npm_lock_patch(SCOPED_PACKAGE_HUNK)
+        self.assertFalse(scoped_incomplete)
+        self.assertEqual(scoped, ["@noble/hashes"])
+        self.assertNotIn("@scope", scoped)
+        self.assertNotIn("@noble", scoped)
+
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="B",
+            required_checks=["CI"],
+        )
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            eligible_details(
+                title="Bump the production group",
+                body="Routine lockfile maintenance.",
+            ),
+            [{"filename": "package-lock.json", "patch": REALISTIC_JSONWEBTOKEN_HUNK}],
+            FakeGitHubClient().checks,
+            [],
+            config,
+            "main",
+        )
+        self.assertFalse(eligible)
+        self.assertIn("jsonwebtoken", reason)
+
+
+class PrecheckPatchNamesStayOutOfUpdatesTests(unittest.TestCase):
+    def test_precheck_tier_a_security_fix_with_realistic_lockfile_diff_stays_eligible(self) -> None:
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="A",
+            required_checks=["CI"],
+        )
+        details = eligible_details(
+            title="Bump lodash from 4.17.20 to 4.17.21",
+            body="Bumps [lodash](https://github.com/lodash/lodash) from 4.17.20 to 4.17.21.",
+            commits=[
+                {
+                    "sha": "abc123",
+                    "author": {"login": "dependabot[bot]"},
+                    "committer": {"login": "web-flow"},
+                    "commit": {"message": "Bump lodash from 4.17.20 to 4.17.21"},
+                }
+            ],
+        )
+        alerts = [
+            {
+                "state": "open",
+                "dependency": {"package": {"name": "lodash"}},
+                "security_vulnerability": {
+                    "first_patched_version": {"identifier": "4.17.21"}
+                },
+            }
+        ]
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            details,
+            [
+                "package.json",
+                {"filename": "package-lock.json", "patch": ORDINARY_LODASH_HUNK},
+            ],
+            FakeGitHubClient().checks,
+            alerts,
+            config,
+            "main",
+        )
+        self.assertTrue(eligible, reason)
+
+    def test_precheck_unidentifiable_pr_with_lockfile_diff_is_still_skipped(self) -> None:
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="B",
+            required_checks=["CI"],
+        )
+        details = eligible_details(
+            title="Update dependencies",
+            body="Routine maintenance.",
+            commits=[
+                {
+                    "sha": "abc123",
+                    "author": {"login": "dependabot[bot]"},
+                    "committer": {"login": "web-flow"},
+                    "commit": {"message": "Update dependencies"},
+                }
+            ],
+        )
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            details,
+            [{"filename": "package-lock.json", "patch": ORDINARY_LODASH_HUNK}],
+            FakeGitHubClient().checks,
+            [],
+            config,
+            "main",
+        )
+        self.assertFalse(eligible)
+        self.assertIn("Could not identify the packages", reason)
 
 
 if __name__ == "__main__":

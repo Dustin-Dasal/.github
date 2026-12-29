@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import math
 import os
@@ -168,10 +169,52 @@ LOCKFILE_BASENAMES = frozenset(
         "gemfile.lock",
     }
 )
-PATCH_PACKAGE_RES = (
-    re.compile(r"""^\+\s*["'](@?[^"']+)["']\s*:""", re.MULTILINE),
-    re.compile(r"""^\+\s*["']?node_modules/(@?[^/"'\s]+)""", re.MULTILINE),
-    re.compile(r"""^\+\s*name\s*=\s*["']([^"']+)["']""", re.MULTILINE),
+LOCKFILE_FIELD_NAMES = frozenset(
+    {
+        "",
+        "packages",
+        "dependencies",
+        "devdependencies",
+        "optionaldependencies",
+        "peerdependencies",
+        "requires",
+        "version",
+        "resolved",
+        "integrity",
+        "dev",
+        "optional",
+        "peer",
+        "engines",
+        "license",
+        "funding",
+        "bin",
+        "os",
+        "cpu",
+        "libc",
+        "deprecated",
+        "hasinstallscript",
+        "workspaces",
+        "name",
+        "lockfileversion",
+        "requirespython",
+        "metadata",
+        "checksum",
+        "dependencies",
+    }
+)
+NPM_LOCK_HEADER_RE = re.compile(
+    r"""^\s*"(?P<key>[^"]+)"\s*:\s*\{\s*$"""
+)
+YARN_HEADER_RE = re.compile(
+    r"""^"?((?:@[^/"'\s]+/)?[^@"'\s,]+)@"""
+)
+PNPM_HEADER_RE = re.compile(
+    r"""^'?/?((?:@[^/'@\s]+/)?[^@/'\s]+)@"""
+)
+GO_SUM_RE = re.compile(r"^([^\s]+)\s+v[^\s]+")
+TOML_NAME_RE = re.compile(r"""^name\s*=\s*["']([^"']+)["']""")
+MANIFEST_PACKAGE_RES = (
+    re.compile(r"""^\+\s*["']((?:@[^"']+/)?[^"']+)["']\s*:""", re.MULTILINE),
     re.compile(r"""^\+([A-Za-z0-9_.-]+)==""", re.MULTILINE),
 )
 MARKDOWN_LINK_RE = re.compile(r"^\[(?P<label>[^\]]+)\]\([^)]+\)$")
@@ -630,18 +673,254 @@ def is_lockfile_path(path: str) -> bool:
     return basename in LOCKFILE_BASENAMES
 
 
-def packages_from_patch(patch: str) -> list[str]:
+def _unique_packages(names: Iterable[str]) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
-    for pattern in PATCH_PACKAGE_RES:
-        for match in pattern.finditer(patch or ""):
-            name = match.group(1).strip()
-            key = normalize_package(name)
-            if not key or key in seen or key in {"package", "from", "to", "dependency"}:
-                continue
-            seen.add(key)
-            found.append(name)
+    for name in names:
+        key = normalize_package(name)
+        if not key or key in seen or key in {"package", "from", "to", "dependency"}:
+            continue
+        if key in LOCKFILE_FIELD_NAMES:
+            continue
+        seen.add(key)
+        found.append(name)
     return found
+
+
+def package_name_from_npm_lock_key(key: str) -> str:
+    text = (key or "").strip()
+    if not text:
+        return ""
+    if "node_modules/" in text:
+        return text.rsplit("node_modules/", 1)[-1].strip("/")
+    if text.lower() in LOCKFILE_FIELD_NAMES:
+        return ""
+    return text
+
+
+def _diff_payload(line: str) -> tuple[str, str]:
+    if line.startswith(("+", "-", " ")):
+        return line[0], line[1:]
+    return " ", line
+
+
+def packages_from_npm_lock_patch(patch: str) -> tuple[list[str], bool]:
+    current = ""
+    found: list[str] = []
+    saw_change = False
+    unidentified_change = False
+    for raw in (patch or "").splitlines():
+        if raw.startswith("@@"):
+            current = ""
+            continue
+        marker, payload = _diff_payload(raw)
+        header = NPM_LOCK_HEADER_RE.match(payload)
+        if header:
+            name = package_name_from_npm_lock_key(header.group("key"))
+            if name:
+                current = name
+            continue
+        if marker in {"+", "-"}:
+            saw_change = True
+            if current:
+                found.append(current)
+            else:
+                unidentified_change = True
+    return _unique_packages(found), bool(saw_change and unidentified_change)
+
+
+def packages_from_line_lock_patch(
+    patch: str, header_re: re.Pattern[str]
+) -> tuple[list[str], bool]:
+    current = ""
+    found: list[str] = []
+    saw_change = False
+    unidentified_change = False
+    for raw in (patch or "").splitlines():
+        if raw.startswith("@@"):
+            current = ""
+            continue
+        marker, payload = _diff_payload(raw)
+        header = header_re.match(payload.strip())
+        if header:
+            current = header.group(1)
+            if marker in {"+", "-"}:
+                found.append(current)
+            continue
+        if marker in {"+", "-"}:
+            saw_change = True
+            if current:
+                found.append(current)
+            else:
+                unidentified_change = True
+    return _unique_packages(found), bool(saw_change and unidentified_change)
+
+
+def npm_lock_package_map(text: str) -> dict[str, tuple[str, str, str]]:
+    data = json.loads(text)
+    mapped: dict[str, tuple[str, str, str]] = {}
+
+    def absorb_v1(deps: Any) -> None:
+        if not isinstance(deps, dict):
+            return
+        for name, meta in deps.items():
+            if not isinstance(meta, dict):
+                continue
+            mapped[str(name)] = (
+                str(meta.get("version") or ""),
+                str(meta.get("resolved") or ""),
+                str(meta.get("integrity") or ""),
+            )
+            absorb_v1(meta.get("dependencies"))
+
+    packages = data.get("packages")
+    if isinstance(packages, dict) and packages:
+        for key, meta in packages.items():
+            name = package_name_from_npm_lock_key(str(key))
+            if not name or not isinstance(meta, dict):
+                continue
+            mapped[name] = (
+                str(meta.get("version") or ""),
+                str(meta.get("resolved") or ""),
+                str(meta.get("integrity") or ""),
+            )
+        return mapped
+    absorb_v1(data.get("dependencies"))
+    return mapped
+
+
+def changed_names_from_maps(
+    base_map: dict[str, Any], head_map: dict[str, Any]
+) -> list[str]:
+    names = []
+    for name in sorted(set(base_map) | set(head_map)):
+        if base_map.get(name) != head_map.get(name):
+            names.append(name)
+    return _unique_packages(names)
+
+
+def packages_from_lockfile_contents(path: str, base: str, head: str) -> list[str]:
+    basename = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if basename == "package-lock.json":
+        return changed_names_from_maps(npm_lock_package_map(base), npm_lock_package_map(head))
+    if basename in {"composer.lock"}:
+        def composer_map(text: str) -> dict[str, str]:
+            data = json.loads(text)
+            mapped: dict[str, str] = {}
+            for section in ("packages", "packages-dev"):
+                for item in data.get(section) or []:
+                    if isinstance(item, dict) and item.get("name"):
+                        mapped[str(item["name"])] = str(item.get("version") or "")
+            return mapped
+        return changed_names_from_maps(composer_map(base), composer_map(head))
+    if basename == "go.sum":
+        def go_map(text: str) -> dict[str, str]:
+            mapped: dict[str, str] = {}
+            for line in text.splitlines():
+                match = GO_SUM_RE.match(line.strip())
+                if match:
+                    mapped[match.group(1)] = line.strip()
+            return mapped
+        return changed_names_from_maps(go_map(base), go_map(head))
+    if basename in {"poetry.lock", "pipfile.lock", "cargo.lock", "gemfile.lock"}:
+        def toml_map(text: str) -> dict[str, str]:
+            mapped: dict[str, str] = {}
+            current = ""
+            for line in text.splitlines():
+                match = TOML_NAME_RE.match(line.strip())
+                if match:
+                    current = match.group(1)
+                    mapped.setdefault(current, "")
+                    continue
+                if current:
+                    mapped[current] += line.strip() + "\n"
+            if basename == "pipfile.lock":
+                data = json.loads(text)
+                mapped = {}
+                for section in ("default", "develop"):
+                    for name, meta in (data.get(section) or {}).items():
+                        mapped[str(name)] = json.dumps(meta, sort_keys=True)
+            return mapped
+        return changed_names_from_maps(toml_map(base), toml_map(head))
+    if basename == "yarn.lock":
+        def yarn_map(text: str) -> dict[str, str]:
+            mapped: dict[str, str] = {}
+            current = ""
+            for line in text.splitlines():
+                header = YARN_HEADER_RE.match(line.strip())
+                if header and not line.startswith(" "):
+                    current = header.group(1)
+                    mapped.setdefault(current, "")
+                    continue
+                if current:
+                    mapped[current] += line.strip() + "\n"
+            return mapped
+        return changed_names_from_maps(yarn_map(base), yarn_map(head))
+    if basename == "pnpm-lock.yaml":
+        def pnpm_map(text: str) -> dict[str, str]:
+            mapped: dict[str, str] = {}
+            current = ""
+            for line in text.splitlines():
+                header = PNPM_HEADER_RE.match(line.strip())
+                if header:
+                    current = header.group(1)
+                    mapped.setdefault(current, "")
+                    continue
+                if current:
+                    mapped[current] += line.strip() + "\n"
+            return mapped
+        return changed_names_from_maps(pnpm_map(base), pnpm_map(head))
+    raise ValueError(f"Unsupported lockfile type {basename}")
+
+
+def packages_from_lockfile_record(record: dict[str, Any]) -> tuple[list[str], str | None]:
+    path = str(record.get("filename") or "")
+    basename = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if basename not in LOCKFILE_BASENAMES:
+        return [], f"Lockfile type {basename} cannot be inspected."
+    patch = str(record.get("patch") or "")
+    incomplete = False
+    names: list[str] = []
+    try:
+        if basename == "package-lock.json":
+            names, incomplete = packages_from_npm_lock_patch(patch)
+        elif basename == "yarn.lock":
+            names, incomplete = packages_from_line_lock_patch(patch, YARN_HEADER_RE)
+        elif basename == "pnpm-lock.yaml":
+            names, incomplete = packages_from_line_lock_patch(patch, PNPM_HEADER_RE)
+        elif basename == "go.sum":
+            names, incomplete = packages_from_line_lock_patch(patch, GO_SUM_RE)
+        elif basename in {"poetry.lock", "cargo.lock", "gemfile.lock"}:
+            names, incomplete = packages_from_line_lock_patch(patch, TOML_NAME_RE)
+        elif basename in {"pipfile.lock", "composer.lock"}:
+            incomplete = True
+        else:
+            return [], f"Lockfile type {basename} cannot be inspected."
+    except Exception as exc:  # noqa: BLE001 - fail closed on parse errors
+        return [], f"Could not inspect lockfile {path} ({exc})."
+    if names and not incomplete:
+        return names, None
+    base = record.get("base_content")
+    head = record.get("head_content")
+    if base is None or head is None:
+        if names:
+            return names, None
+        return [], f"Could not identify packages changed in lockfile {path}."
+    try:
+        compared = packages_from_lockfile_contents(path, str(base), str(head))
+    except Exception as exc:  # noqa: BLE001 - fail closed if contents cannot be compared
+        return [], f"Could not compare lockfile {path} ({exc})."
+    if not compared and not names:
+        return [], f"Could not identify packages changed in lockfile {path}."
+    return _unique_packages([*names, *compared]), None
+
+
+def packages_from_patch(patch: str) -> list[str]:
+    found: list[str] = []
+    for pattern in MANIFEST_PACKAGE_RES:
+        for match in pattern.finditer(patch or ""):
+            found.append(match.group(1).strip())
+    return _unique_packages(found)
 
 
 def grouped_update_count_problem(title: str, updates: Sequence[PackageUpdate]) -> str | None:
@@ -670,10 +949,62 @@ def lockfile_inspection_problem(files: Sequence[Any]) -> str | None:
     return None
 
 
-def packages_from_changed_files(files: Sequence[Any]) -> list[str]:
+def enrich_lockfile_records(
+    files: Sequence[Any],
+    details: dict[str, Any],
+    client: Any,
+) -> list[Any]:
+    if not hasattr(client, "file_contents"):
+        return list(files)
+    base_sha = str(details.get("baseRefOid") or "")
+    head_sha = str(details.get("headRefOid") or "")
+    enriched: list[Any] = []
+    for item in files:
+        if not isinstance(item, dict) or not is_lockfile_path(str(item.get("filename") or "")):
+            enriched.append(item)
+            continue
+        record = dict(item)
+        names, incomplete = [], False
+        try:
+            extracted, problem = packages_from_lockfile_record(record)
+            names = extracted
+            incomplete = bool(problem)
+        except Exception:  # noqa: BLE001
+            incomplete = True
+        if (incomplete or not names) and base_sha and head_sha:
+            path = str(record.get("filename") or "")
+            try:
+                record["base_content"] = client.file_contents(path, base_sha)
+                record["head_content"] = client.file_contents(path, head_sha)
+            except Exception:  # noqa: BLE001 - evaluation will fail closed
+                pass
+        enriched.append(record)
+    return enriched
+
+
+def packages_from_changed_files(files: Sequence[Any]) -> tuple[list[str], str | None]:
     names: list[str] = []
     seen: set[str] = set()
+    originals = {
+        str(item.get("filename") or ""): item
+        for item in files
+        if isinstance(item, dict) and item.get("filename")
+    }
+    string_only = bool(files) and all(isinstance(item, str) for item in files)
     for record in changed_file_records(files):
+        path = record["filename"]
+        source = originals.get(path, record)
+        if is_lockfile_path(path) and not string_only:
+            extracted, problem = packages_from_lockfile_record(source)
+            if problem:
+                return [], problem
+            for name in extracted:
+                key = normalize_package(name)
+                if key in seen:
+                    continue
+                seen.add(key)
+                names.append(name)
+            continue
         patch = record.get("patch")
         if not patch:
             continue
@@ -683,7 +1014,7 @@ def packages_from_changed_files(files: Sequence[Any]) -> list[str]:
                 continue
             seen.add(key)
             names.append(name)
-    return names
+    return names, None
 
 
 def is_github_app_bot(login: str) -> bool:
@@ -1182,6 +1513,7 @@ class GitHubClient:
             "isDraft": bool(rest.get("draft")),
             "author": {"login": ((rest.get("user") or {}).get("login")) or ""},
             "baseRefName": (base.get("ref") if isinstance(base, dict) else "") or "",
+            "baseRefOid": (base.get("sha") if isinstance(base, dict) else "") or "",
             "headRefOid": (head.get("sha") if isinstance(head, dict) else "") or "",
             "mergeable": view.get("mergeable") or "",
             "mergeStateStatus": view.get("mergeStateStatus") or "",
@@ -1191,6 +1523,15 @@ class GitHubClient:
             "baseRepoFullName": base_repo,
             "commits": commits,
         }
+
+    def file_contents(self, path: str, ref: str) -> str:
+        data = self.api_json(f"repos/{self.repo}/contents/{path}?ref={ref}")
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Could not read {path} at {ref}.")
+        content = data.get("content") or ""
+        if str(data.get("encoding") or "") == "base64":
+            return base64.b64decode(content).decode("utf-8")
+        return str(content)
 
     def pr_files(self, number: int) -> list[dict[str, Any]]:
         data = self.api_json(
@@ -1396,13 +1737,9 @@ def evaluate_pull_request(
     group_problem = grouped_update_count_problem(str(details.get("title") or ""), updates)
     if group_problem:
         return False, f"PR #{number} skipped: {group_problem}", False
-    file_packages = packages_from_changed_files(files)
-    for package in file_packages:
-        if not any(
-            normalize_package(update.package) == normalize_package(package)
-            for update in updates
-        ):
-            updates.append(PackageUpdate(package, "0.0.0", "0.0.0"))
+    file_packages, file_problem = packages_from_changed_files(files)
+    if file_problem:
+        return False, f"PR #{number} skipped: {file_problem}", False
     lockfile_problem = lockfile_inspection_problem(files)
     if lockfile_problem:
         return False, f"PR #{number} skipped: {lockfile_problem}", False
@@ -1544,7 +1881,7 @@ def inspect_open_dependabot_prs(
             continue
         details = gh.pr_details(number)
         try:
-            files = gh.pr_files(number)
+            files = enrich_lockfile_records(gh.pr_files(number), details, gh)
         except Exception as exc:  # noqa: BLE001 - fail closed on file fetch errors
             inspected.append(
                 {
@@ -1706,7 +2043,7 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
         number = int(item["number"])
         details = gh.pr_details(number)
         try:
-            files = gh.pr_files(number)
+            files = enrich_lockfile_records(gh.pr_files(number), details, gh)
         except Exception as exc:  # noqa: BLE001 - fail closed on file fetch errors
             reason = f"PR #{number} skipped: could not fetch changed files ({exc})."
             log(reason)

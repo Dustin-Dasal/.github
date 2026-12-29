@@ -174,8 +174,14 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
         raise ValidationError(
             f"{path} must leave owner and repositories unset so the minted token stays scoped to the caller repository."
         )
-    if "inputs.dry_run && ''" not in text:
+    if "!inputs.dry_run && (steps.app-token.outputs.token || secrets.merge_token) || ''" not in text:
         raise ValidationError(f"{path} must pass an empty MERGE_TOKEN during dry-run.")
+    if "!inputs.dry_run && (steps.app-token.outputs.app-slug" not in text:
+        raise ValidationError(f"{path} must pass an empty MERGE_ACTOR during dry-run.")
+    if "inputs.dry_run && '' ||" in text:
+        raise ValidationError(
+            f"{path} must not use a falsy empty-string dry-run expression for merge credentials."
+        )
     if "GH_TOKEN: ${{ github.token }}" not in text:
         raise ValidationError(f"{path} must use the workflow token for gh reads.")
 
