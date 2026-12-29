@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -17,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 CT = ZoneInfo("America/Chicago")
 DEPENDABOT_PR_AUTHOR = "dependabot[bot]"
+APP_BOT_SUFFIX = "[bot]"
 TRUSTED_COMMIT_AUTHORS = frozenset({DEPENDABOT_PR_AUTHOR})
 TRUSTED_COMMIT_COMMITTERS = frozenset({DEPENDABOT_PR_AUTHOR, "web-flow"})
 MAJOR_LABEL = "dependabot-major"
@@ -152,6 +154,26 @@ TABLE_ROW_RE = re.compile(
     rf"^\|\s*`?(?P<pkg>[^|]+?)`?\s*\|\s*`?(?P<frm>{VERSION_TOKEN})`?\s*\|\s*`?(?P<to>{VERSION_TOKEN})`?\s*\|",
     re.MULTILINE,
 )
+GROUP_COUNT_RE = re.compile(r"\bwith\s+(?P<count>\d+)\s+updates?\b", re.IGNORECASE)
+LOCKFILE_BASENAMES = frozenset(
+    {
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "poetry.lock",
+        "pipfile.lock",
+        "go.sum",
+        "cargo.lock",
+        "composer.lock",
+        "gemfile.lock",
+    }
+)
+PATCH_PACKAGE_RES = (
+    re.compile(r"""^\+\s*["'](@?[^"']+)["']\s*:""", re.MULTILINE),
+    re.compile(r"""^\+\s*["']?node_modules/(@?[^/"'\s]+)""", re.MULTILINE),
+    re.compile(r"""^\+\s*name\s*=\s*["']([^"']+)["']""", re.MULTILINE),
+    re.compile(r"""^\+([A-Za-z0-9_.-]+)==""", re.MULTILINE),
+)
 MARKDOWN_LINK_RE = re.compile(r"^\[(?P<label>[^\]]+)\]\([^)]+\)$")
 DETAILS_BLOCK_RE = re.compile(r"<details\b[^>]*>.*?</details>", re.IGNORECASE | re.DOTALL)
 DEPENDABOT_CONFIG_PATHS = frozenset(
@@ -284,9 +306,9 @@ def seconds_until_merge_window(
     opening = next_merge_window_open(current)
     if opening is None:
         return None
-    wait_seconds = int((opening - current).total_seconds())
-    if wait_seconds < 0:
-        return 0
+    wait_seconds = math.ceil((opening - current).total_seconds())
+    if wait_seconds <= 0:
+        wait_seconds = 1
     if wait_seconds > max_wait_seconds:
         return None
     return wait_seconds
@@ -445,6 +467,12 @@ def extract_updates(title: str, body: str, commit_messages: Iterable[str] = ()) 
                         matched = True
                 if not matched:
                     add(package, "0.0.0", "0.0.0", kind)
+        for package in names:
+            if not any(
+                normalize_package(update.package) == normalize_package(package)
+                for update in found.values()
+            ):
+                add(package, "0.0.0", "0.0.0")
 
     return list(found.values())
 
@@ -572,6 +600,97 @@ def sensitive_updates(
     return held
 
 
+def changed_file_records(files: Sequence[Any]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for item in files:
+        if isinstance(item, str):
+            records.append({"filename": item, "patch": None, "previous_filename": ""})
+        elif isinstance(item, dict) and item.get("filename"):
+            records.append(
+                {
+                    "filename": str(item.get("filename") or ""),
+                    "patch": item.get("patch"),
+                    "previous_filename": str(item.get("previous_filename") or ""),
+                }
+            )
+    return records
+
+
+def changed_file_paths(files: Sequence[Any]) -> list[str]:
+    paths: list[str] = []
+    for record in changed_file_records(files):
+        paths.append(record["filename"])
+        if record.get("previous_filename"):
+            paths.append(str(record["previous_filename"]))
+    return paths
+
+
+def is_lockfile_path(path: str) -> bool:
+    basename = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return basename in LOCKFILE_BASENAMES
+
+
+def packages_from_patch(patch: str) -> list[str]:
+    found: list[str] = []
+    seen: set[str] = set()
+    for pattern in PATCH_PACKAGE_RES:
+        for match in pattern.finditer(patch or ""):
+            name = match.group(1).strip()
+            key = normalize_package(name)
+            if not key or key in seen or key in {"package", "from", "to", "dependency"}:
+                continue
+            seen.add(key)
+            found.append(name)
+    return found
+
+
+def grouped_update_count_problem(title: str, updates: Sequence[PackageUpdate]) -> str | None:
+    match = GROUP_COUNT_RE.search(title or "")
+    if not match:
+        return None
+    expected = int(match.group("count"))
+    actual = len({normalize_package(update.package) for update in updates})
+    if actual != expected:
+        return (
+            f"Grouped update count is {expected}, but {actual} package(s) could be identified."
+        )
+    return None
+
+
+def lockfile_inspection_problem(files: Sequence[Any]) -> str | None:
+    if files and all(isinstance(item, str) for item in files):
+        return None
+    for record in changed_file_records(files):
+        path = record["filename"]
+        if not is_lockfile_path(path):
+            continue
+        patch = record.get("patch")
+        if patch is None or str(patch).strip() == "":
+            return f"Lockfile {path} changed but its patch is missing."
+    return None
+
+
+def packages_from_changed_files(files: Sequence[Any]) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for record in changed_file_records(files):
+        patch = record.get("patch")
+        if not patch:
+            continue
+        for name in packages_from_patch(str(patch)):
+            key = normalize_package(name)
+            if key in seen:
+                continue
+            seen.add(key)
+            names.append(name)
+    return names
+
+
+def is_github_app_bot(login: str) -> bool:
+    value = (login or "").strip()
+    return value.endswith(APP_BOT_SUFFIX) and value != DEPENDABOT_PR_AUTHOR
+
+
 def is_dependabot_author(login: str | None) -> bool:
     return (login or "").strip() == DEPENDABOT_PR_AUTHOR
 
@@ -633,11 +752,11 @@ def is_base_update_merge_commit(
     if not looks_like_base_update_merge_commit(commit):
         return False
     actor = (merge_actor or "").strip()
-    if not actor:
+    if not actor or not is_github_app_bot(actor):
         return False
     author = commit_login(commit, "author")
     committer = commit_login(commit, "committer")
-    if author != actor or committer != "web-flow":
+    if author != actor or not is_github_app_bot(author) or committer != "web-flow":
         return False
     if not commit_is_github_verified(commit):
         return False
@@ -881,15 +1000,33 @@ def build_merge_command(pr_number: int, head_sha: str) -> list[str]:
     return command
 
 
-def default_gh_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+def _gh_env(token: str) -> dict[str, str]:
     env = os.environ.copy()
-    env.setdefault("GH_TOKEN", env.get("GITHUB_TOKEN", ""))
+    env.pop("MERGE_TOKEN", None)
+    env["GH_TOKEN"] = token
+    env["GITHUB_TOKEN"] = token
+    return env
+
+
+def default_gh_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    token = os.environ.get("GITHUB_TOKEN", "") or os.environ.get("GH_TOKEN", "")
     return subprocess.run(
         list(args),
         check=False,
         capture_output=True,
         text=True,
-        env=env,
+        env=_gh_env(token),
+    )
+
+
+def merge_gh_runner(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    token = os.environ.get("MERGE_TOKEN", "")
+    return subprocess.run(
+        list(args),
+        check=False,
+        capture_output=True,
+        text=True,
+        env=_gh_env(token),
     )
 
 
@@ -921,12 +1058,24 @@ def flatten_paginated(data: Any) -> list[Any]:
 
 
 class GitHubClient:
-    def __init__(self, repo: str, runner: GhRunner | None = None) -> None:
+    def __init__(
+        self,
+        repo: str,
+        runner: GhRunner | None = None,
+        merge_runner: GhRunner | None = None,
+    ) -> None:
         self.repo = repo
         self.runner = runner or default_gh_runner
+        self.merge_runner = merge_runner or merge_gh_runner
 
-    def run(self, args: Sequence[str], allow_fail: bool = False) -> str:
-        result = self.runner(args)
+    def run(
+        self,
+        args: Sequence[str],
+        allow_fail: bool = False,
+        use_merge_token: bool = False,
+    ) -> str:
+        runner = self.merge_runner if use_merge_token else self.runner
+        result = runner(args)
         if result.returncode != 0 and not allow_fail:
             detail = (result.stderr or result.stdout or "").strip()
             raise RuntimeError(f"{' '.join(args)} failed: {detail}")
@@ -950,7 +1099,8 @@ class GitHubClient:
 
     def authenticated_login(self) -> str:
         try:
-            data = self.api_json("user")
+            raw = self.run(["gh", "api", "user"], use_merge_token=True)
+            data = json.loads(raw or "{}")
         except Exception:  # noqa: BLE001 - installation tokens cannot call /user
             return ""
         if isinstance(data, dict):
@@ -1042,19 +1192,23 @@ class GitHubClient:
             "commits": commits,
         }
 
-    def pr_files(self, number: int) -> list[str]:
+    def pr_files(self, number: int) -> list[dict[str, Any]]:
         data = self.api_json(
             f"repos/{self.repo}/pulls/{number}/files?per_page=100",
             paginate=True,
         )
         files = data if isinstance(data, list) else []
-        paths: list[str] = []
+        records: list[dict[str, Any]] = []
         for item in files:
             if isinstance(item, dict) and item.get("filename"):
-                paths.append(str(item["filename"]))
-                if item.get("previous_filename"):
-                    paths.append(str(item["previous_filename"]))
-        return paths
+                records.append(
+                    {
+                        "filename": str(item["filename"]),
+                        "previous_filename": str(item.get("previous_filename") or ""),
+                        "patch": item.get("patch"),
+                    }
+                )
+        return records
 
     def open_dependabot_alerts(self) -> list[dict[str, Any]]:
         data = self.api_json(
@@ -1167,7 +1321,7 @@ class GitHubClient:
     def merge_pr(self, number: int, head_sha: str) -> None:
         command = build_merge_command(number, head_sha)
         command.extend(["--repo", self.repo])
-        self.run(command)
+        self.run(command, use_merge_token=True)
 
     def update_pr_branch(self, number: int, head_sha: str) -> None:
         self.run(
@@ -1179,7 +1333,8 @@ class GitHubClient:
                 f"repos/{self.repo}/pulls/{number}/update-branch",
                 "-f",
                 f"expected_head_sha={head_sha}",
-            ]
+            ],
+            use_merge_token=True,
         )
 
 
@@ -1202,7 +1357,7 @@ def commit_messages_from_pr(details: dict[str, Any]) -> list[str]:
 
 def evaluate_pull_request(
     details: dict[str, Any],
-    files: Sequence[str],
+    files: Sequence[Any],
     checks: Sequence[CheckResult],
     alerts: Sequence[dict[str, Any]],
     config: SweepConfig,
@@ -1238,6 +1393,19 @@ def evaluate_pull_request(
         str(details.get("body") or ""),
         commit_messages_from_pr(details),
     )
+    group_problem = grouped_update_count_problem(str(details.get("title") or ""), updates)
+    if group_problem:
+        return False, f"PR #{number} skipped: {group_problem}", False
+    file_packages = packages_from_changed_files(files)
+    for package in file_packages:
+        if not any(
+            normalize_package(update.package) == normalize_package(package)
+            for update in updates
+        ):
+            updates.append(PackageUpdate(package, "0.0.0", "0.0.0"))
+    lockfile_problem = lockfile_inspection_problem(files)
+    if lockfile_problem:
+        return False, f"PR #{number} skipped: {lockfile_problem}", False
     is_major = updates_include_major(
         updates,
         str(details.get("title") or ""),
@@ -1254,16 +1422,24 @@ def evaluate_pull_request(
     if guard_reason:
         return False, f"PR #{number} skipped: {guard_reason}", False
 
-    if not files:
+    paths = changed_file_paths(files)
+    if not paths:
         return False, f"PR #{number} skipped: changed-file list is empty or could not be fetched.", False
 
-    denied = blocked_paths(files)
+    denied = blocked_paths(paths)
     if denied:
         shown = ", ".join(denied[:8])
         extra = "" if len(denied) <= 8 else f" (+{len(denied) - 8} more)"
         return False, f"PR #{number} touches blocked paths: {shown}{extra}.", False
 
     held = sensitive_updates(updates, parse_csv(config.extra_sensitive_packages))
+    extra_held = [
+        name
+        for name in file_packages
+        if package_is_sensitive(name, parse_csv(config.extra_sensitive_packages))
+        and name not in held
+    ]
+    held.extend(extra_held)
     if held:
         names = ", ".join(held)
         return False, (
@@ -1330,6 +1506,13 @@ def wait_for_merge_window(config: SweepConfig) -> tuple[bool, str]:
     if config.clock is None and config.now is not None:
         config.now = now_in_chicago(config.now) + timedelta(seconds=wait_seconds)
     proceed, window_message = time_window_decision(resolve_now(config), dry_run=False)
+    if not proceed:
+        # A truncated or early wake can land just before :20. Sleep one more
+        # second and re-check so the run continues only inside the window.
+        sleeper(1)
+        if config.clock is None and config.now is not None:
+            config.now = now_in_chicago(config.now) + timedelta(seconds=1)
+        proceed, window_message = time_window_decision(resolve_now(config), dry_run=False)
     return proceed, window_message
 
 
@@ -1418,6 +1601,8 @@ def candidate_needs_live_action(
     if not item.get("eligible"):
         return False
     if item.get("behind"):
+        if not config.dry_run and not is_github_app_bot(config.merge_actor):
+            return False
         commits = (item.get("details") or {}).get("commits") or []
         return not latest_commit_is_pending_base_update(
             commits,
@@ -1585,6 +1770,23 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
                 log(reason)
                 outcome.skipped.append((number, reason))
                 continue
+            if outcome.updated or outcome.would_update:
+                reason = (
+                    f"PR #{number} skipped: this sweep already updated one behind-main "
+                    "pull request."
+                )
+                log(reason)
+                outcome.skipped.append((number, reason))
+                continue
+            if not config.dry_run and not is_github_app_bot(config.merge_actor):
+                reason = (
+                    f"PR #{number} is behind main. The PAT fallback can merge clean "
+                    "pull requests, but it cannot create a trusted base-update commit. "
+                    "Behind-main updates need the dedicated GitHub App."
+                )
+                log(reason)
+                outcome.skipped.append((number, reason))
+                continue
             if config.dry_run:
                 log(
                     f"DRY RUN: would update PR #{number} from main at {head_sha}, "
@@ -1687,9 +1889,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_run=parse_dry_run_flag(args.dry_run),
         block_major_version_bump_to=args.block_major_version_bump_to,
         extra_sensitive_packages=args.extra_sensitive_packages,
-        merge_token=os.environ.get("MERGE_TOKEN", ""),
+        merge_token="" if parse_dry_run_flag(args.dry_run) else os.environ.get("MERGE_TOKEN", ""),
         github_token=os.environ.get("GITHUB_TOKEN", "") or os.environ.get("GH_TOKEN", ""),
-        merge_actor=os.environ.get("MERGE_ACTOR", ""),
+        merge_actor="" if parse_dry_run_flag(args.dry_run) else os.environ.get("MERGE_ACTOR", ""),
     )
     try:
         outcome = run_sweep(config)

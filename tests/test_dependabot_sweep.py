@@ -32,11 +32,12 @@ def trusted_commit(sha: str = "abc123") -> dict:
 
 
 MAIN_PARENT_SHA = "cccccccccccccccccccccccccccccccccccccccc"
+APP_MERGE_ACTOR = "dependabot-sweep[bot]"
 
 
 def update_merge_commit(
     sha: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    author: str = "ddasal",
+    author: str = APP_MERGE_ACTOR,
     committer: str = "web-flow",
     second_parent: str = MAIN_PARENT_SHA,
     verified: bool = True,
@@ -389,7 +390,7 @@ def live_config(**overrides) -> sweep.SweepConfig:
         "now": ct(2026, 12, 23, 14, 30),
         "merge_token": LIVE_MERGE_TOKEN,
         "github_token": WORKFLOW_GITHUB_TOKEN,
-        "merge_actor": "ddasal",
+        "merge_actor": APP_MERGE_ACTOR,
     }
     values.update(overrides)
     return sweep.SweepConfig(**values)
@@ -1099,7 +1100,7 @@ class Item3BehindMainUpdateTests(unittest.TestCase):
         ]
         trusted, reason = sweep.commits_are_trusted(
             client.details["commits"],
-            merge_actor="ddasal",
+            merge_actor=APP_MERGE_ACTOR,
             commit_on_main=client.commit_is_on_main,
         )
         self.assertTrue(trusted, reason)
@@ -1192,7 +1193,8 @@ class Item5DryRunDefaultTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertNotIn("gh workflow run", workflow)
-        self.assertIn("inputs.dry_run && github.token", workflow)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", workflow)
+        self.assertIn("inputs.dry_run && ''", workflow)
 
 
 class ReviewFixMergeCommitTrustTests(unittest.TestCase):
@@ -1204,7 +1206,7 @@ class ReviewFixMergeCommitTrustTests(unittest.TestCase):
         ]
         trusted, reason = sweep.commits_are_trusted(
             other_author,
-            merge_actor="ddasal",
+            merge_actor=APP_MERGE_ACTOR,
             commit_on_main=client.commit_is_on_main,
         )
         self.assertFalse(trusted)
@@ -1216,7 +1218,7 @@ class ReviewFixMergeCommitTrustTests(unittest.TestCase):
         ]
         trusted, reason = sweep.commits_are_trusted(
             foreign_parent,
-            merge_actor="ddasal",
+            merge_actor=APP_MERGE_ACTOR,
             commit_on_main=client.commit_is_on_main,
         )
         self.assertFalse(trusted)
@@ -1228,7 +1230,7 @@ class ReviewFixMergeCommitTrustTests(unittest.TestCase):
         ]
         trusted, reason = sweep.commits_are_trusted(
             unverified,
-            merge_actor="ddasal",
+            merge_actor=APP_MERGE_ACTOR,
             commit_on_main=client.commit_is_on_main,
         )
         self.assertFalse(trusted)
@@ -1236,7 +1238,7 @@ class ReviewFixMergeCommitTrustTests(unittest.TestCase):
         genuine = [trusted_commit(), update_merge_commit()]
         trusted, reason = sweep.commits_are_trusted(
             genuine,
-            merge_actor="ddasal",
+            merge_actor=APP_MERGE_ACTOR,
             commit_on_main=client.commit_is_on_main,
         )
         self.assertTrue(trusted, reason)
@@ -1269,7 +1271,7 @@ class ReviewFixGitHubAppMintTests(unittest.TestCase):
             "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e",
             workflow,
         )
-        self.assertIn("secrets.app_id", workflow)
+        self.assertIn("secrets.app_client_id", workflow)
         self.assertIn("secrets.app_private_key", workflow)
         self.assertIn("secrets.merge_token", workflow)
         self.assertIn("!inputs.dry_run && steps.app-creds.outputs.present", workflow)
@@ -1278,7 +1280,7 @@ class ReviewFixGitHubAppMintTests(unittest.TestCase):
             ROOT / ".github/workflows/dependabot-sweep-reusable.yml"
         )
         secrets = ((validate_workflows.workflow_trigger(data).get("workflow_call") or {}).get("secrets")) or {}
-        self.assertIs(secrets["app_id"].get("required"), False)
+        self.assertIs(secrets["app_client_id"].get("required"), False)
         self.assertIs(secrets["app_private_key"].get("required"), False)
         self.assertIs(secrets["merge_token"].get("required"), False)
 
@@ -1296,6 +1298,175 @@ class ReviewFixGitHubAppMintTests(unittest.TestCase):
         self.assertEqual(dry.would_merge, [12])
         self.assertEqual(client.merged, [])
         self.assertEqual(client.updated, [])
+
+
+class BoardWaitRoundingTests(unittest.TestCase):
+    def test_board_wait_wakes_inside_merge_window(self) -> None:
+        start = datetime(2026, 12, 23, 14, 19, 59, 400000, tzinfo=CT)
+        wait_seconds = sweep.seconds_until_merge_window(start)
+        self.assertEqual(wait_seconds, 1)
+        woke = start + timedelta(seconds=wait_seconds or 0)
+        self.assertTrue(sweep.is_within_merge_window(woke))
+        truncated = int((sweep.next_merge_window_open(start) - start).total_seconds())
+        self.assertEqual(truncated, 0)
+        self.assertFalse(sweep.is_within_merge_window(start + timedelta(seconds=truncated)))
+
+
+class BoardUpdateCapTests(unittest.TestCase):
+    def test_board_caps_branch_updates_at_one_pr_per_run(self) -> None:
+        client = FakeGitHubClient()
+        client.list_open_prs = lambda: [  # type: ignore[method-assign]
+            {
+                "number": 12,
+                "isDraft": False,
+                "author": {"login": "dependabot[bot]"},
+                "baseRefName": "main",
+            },
+            {
+                "number": 13,
+                "isDraft": False,
+                "author": {"login": "dependabot[bot]"},
+                "baseRefName": "main",
+            },
+        ]
+        details = {
+            12: eligible_details(number=12, mergeStateStatus="BEHIND"),
+            13: eligible_details(number=13, mergeStateStatus="BEHIND"),
+        }
+        client.pr_details = lambda number: details[number]  # type: ignore[method-assign]
+        outcome = sweep.run_sweep(live_config(), client)  # type: ignore[arg-type]
+        self.assertEqual(outcome.updated, [12])
+        self.assertEqual(len(client.updated), 1)
+        self.assertEqual(client.merged, [])
+
+
+class BoardSensitiveDependencyInspectionTests(unittest.TestCase):
+    def test_board_skips_metadata_only_stripe_and_lockfile_only_jsonwebtoken(self) -> None:
+        config = sweep.SweepConfig(
+            repo="Dustin-Dasal/example",
+            tier="B",
+            required_checks=["CI"],
+        )
+        metadata_only = eligible_details(
+            title="Bump the production group",
+            body="updated-dependencies:\n- dependency-name: stripe\n",
+        )
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            metadata_only,
+            ["package.json"],
+            FakeGitHubClient().checks,
+            [],
+            config,
+            "main",
+        )
+        self.assertFalse(eligible)
+        self.assertIn("stripe", reason)
+
+        lockfile_only = eligible_details(
+            title="Bump requests from 2.31.0 to 2.32.0",
+            body="Bumps requests from 2.31.0 to 2.32.0.",
+        )
+        eligible, reason, _ = sweep.evaluate_pull_request(
+            lockfile_only,
+            [
+                {
+                    "filename": "package-lock.json",
+                    "patch": '+    "node_modules/jsonwebtoken": {\n+      "version": "9.0.2"\n',
+                }
+            ],
+            FakeGitHubClient().checks,
+            [],
+            config,
+            "main",
+        )
+        self.assertFalse(eligible)
+        self.assertIn("jsonwebtoken", reason)
+
+
+class BoardAppOnlyMergeTrustTests(unittest.TestCase):
+    def test_board_app_authored_update_stays_eligible_and_pat_owner_merge_is_skipped(self) -> None:
+        client = FakeGitHubClient()
+        app_commits = [trusted_commit(), update_merge_commit(author=APP_MERGE_ACTOR)]
+        trusted, reason = sweep.commits_are_trusted(
+            app_commits,
+            merge_actor=APP_MERGE_ACTOR,
+            commit_on_main=client.commit_is_on_main,
+        )
+        self.assertTrue(trusted, reason)
+
+        pat_commits = [trusted_commit(), update_merge_commit(author="ddasal")]
+        trusted, reason = sweep.commits_are_trusted(
+            pat_commits,
+            merge_actor="ddasal",
+            commit_on_main=client.commit_is_on_main,
+        )
+        self.assertFalse(trusted)
+
+        client.details = eligible_details(mergeStateStatus="BEHIND")
+        outcome = sweep.run_sweep(
+            live_config(merge_actor="ddasal"),
+            client,  # type: ignore[arg-type]
+        )
+        self.assertEqual(client.updated, [])
+        self.assertEqual(outcome.updated, [])
+        self.assertTrue(any("PAT fallback" in reason for _number, reason in outcome.skipped))
+
+
+class BoardAppTokenScopeTests(unittest.TestCase):
+    def test_board_minted_app_token_is_scoped_to_caller_repo_by_default(self) -> None:
+        path = ROOT / ".github/workflows/dependabot-sweep-reusable.yml"
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("client-id:", text)
+        self.assertNotRegex(text, r"(?m)^\s*app-id:")
+        mint_block = text.split("Mint a GitHub App installation token", 1)[-1].split(
+            "Sweep eligible Dependabot pull requests", 1
+        )[0]
+        self.assertNotRegex(mint_block, r"(?m)^\s*owner:")
+        self.assertNotRegex(mint_block, r"(?m)^\s*repositories:")
+        validate_workflows.validate_reusable(path, validate_workflows.load_workflow(path), text)
+
+
+class BoardDryRunCredentialIsolationTests(unittest.TestCase):
+    def test_board_dry_run_keeps_credentials_out_and_live_partial_app_creds_fail_closed(self) -> None:
+        workflow = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("if: ${{ !inputs.dry_run }}", workflow)
+        self.assertIn("MERGE_TOKEN: ${{ inputs.dry_run && ''", workflow)
+        source = (ROOT / "scripts/dependabot_sweep.py").read_text(encoding="utf-8")
+        self.assertIn('env.pop("MERGE_TOKEN", None)', source)
+        self.assertIn("Live mode has app_client_id without app_private_key", workflow)
+        self.assertIn("Live mode has app_private_key without app_client_id", workflow)
+
+        client = FakeGitHubClient()
+        dry = sweep.run_sweep(
+            sweep.SweepConfig(
+                repo="Dustin-Dasal/example",
+                tier="B",
+                required_checks=["CI"],
+                dry_run=True,
+                merge_token=LIVE_MERGE_TOKEN,
+                now=ct(2026, 12, 23, 14, 30),
+            ),
+            client,  # type: ignore[arg-type]
+        )
+        self.assertEqual(dry.would_merge, [12])
+        self.assertEqual(client.merged, [])
+        self.assertEqual(client.updated, [])
+        self.assertEqual(client.labeled, [])
+
+
+class BoardSplitTokenUseTests(unittest.TestCase):
+    def test_board_merge_credential_is_used_only_for_merge_update_and_identity(self) -> None:
+        source = (ROOT / "scripts/dependabot_sweep.py").read_text(encoding="utf-8")
+        self.assertIn("def merge_gh_runner", source)
+        self.assertIn("use_merge_token=True", source)
+        self.assertIn('os.environ.get("MERGE_TOKEN", "")', source)
+        workflow = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("GH_TOKEN: ${{ github.token }}", workflow)
+        self.assertNotIn("inputs.dry_run && github.token || steps.app-token.outputs.token", workflow)
 
 
 if __name__ == "__main__":

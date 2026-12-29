@@ -16,21 +16,27 @@
 #         statuses: read
 #         vulnerability-alerts: read
 #       secrets:
-#         app_id: ${{ secrets.DEPENDABOT_SWEEP_APP_ID }}
+#         app_client_id: ${{ secrets.DEPENDABOT_SWEEP_APP_CLIENT_ID }}
 #         app_private_key: ${{ secrets.DEPENDABOT_SWEEP_APP_PRIVATE_KEY }}
 #         merge_token: ${{ secrets.DEPENDABOT_SWEEP_TOKEN }}
 #
 # Required inputs: tier, required_checks.
 # Optional inputs: max_merges, dry_run, block_major_version_bump_to,
 # extra_sensitive_packages.
-# Optional secrets: app_id and app_private_key, or merge_token as a
+# Optional secrets: app_client_id and app_private_key, or merge_token as a
 # fine-grained PAT. Live merges refuse to run without one of those.
-# A GitHub App installation token is minted at run time and is never stored
-# as a static secret. dry_run defaults to true, so an omitted input cannot
-# enable live merges. Dry-run does not mint an App token.
+# Partial App credentials fail closed in live mode.
+# A GitHub App installation token is minted at run time, scoped to the caller
+# repository by default, and is never stored as a static secret.
+# dry_run defaults to true, so an omitted input cannot enable live merges.
+# Dry-run does not read App credentials, mint an App token, or receive MERGE_TOKEN.
+# Behind-main updates require the GitHub App. The PAT fallback can merge a
+# clean pull request, but it will not update a behind-main pull request.
 # Output: merged_count (from jobs.sweep.outputs.merged_count).
 # Callers that want a post-sweep deploy can add a local job with needs: sweep
 # and the actions write permission. This reusable workflow does not request it.
+# A live merge uses a credential that triggers the caller repository's
+# push-to-main CI and deploy.
 #
 # Tier A merges only non-major updates that fix open Dependabot alerts.
 # Tier B also allows non-major minor and patch updates. Semver-major updates
@@ -76,8 +82,8 @@ on:
       merge_token:
         description: Optional fine-grained PAT used for live merges when App credentials are not provided.
         required: false
-      app_id:
-        description: Optional GitHub App ID used to mint a short-lived installation token at run time.
+      app_client_id:
+        description: Optional GitHub App client ID used to mint a short-lived installation token at run time.
         required: false
       app_private_key:
         description: Optional GitHub App private key used to mint a short-lived installation token at run time.
@@ -144,12 +150,21 @@ jobs:
 
       - name: Detect GitHub App credentials for live merges
         id: app-creds
+        if: ${{ !inputs.dry_run }}
         env:
-          APP_ID: ${{ secrets.app_id }}
+          APP_CLIENT_ID: ${{ secrets.app_client_id }}
           APP_PRIVATE_KEY: ${{ secrets.app_private_key }}
         run: |
           set -euo pipefail
-          if [ -n "${APP_ID}" ] && [ -n "${APP_PRIVATE_KEY}" ]; then
+          if [ -n "${APP_CLIENT_ID}" ] && [ -z "${APP_PRIVATE_KEY}" ]; then
+            echo "Live mode has app_client_id without app_private_key. Refusing to continue."
+            exit 1
+          fi
+          if [ -z "${APP_CLIENT_ID}" ] && [ -n "${APP_PRIVATE_KEY}" ]; then
+            echo "Live mode has app_private_key without app_client_id. Refusing to continue."
+            exit 1
+          fi
+          if [ -n "${APP_CLIENT_ID}" ] && [ -n "${APP_PRIVATE_KEY}" ]; then
             echo "present=true" >> "${GITHUB_OUTPUT}"
           else
             echo "present=false" >> "${GITHUB_OUTPUT}"
@@ -160,10 +175,8 @@ jobs:
         if: ${{ !inputs.dry_run && steps.app-creds.outputs.present == 'true' }}
         uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
-          app-id: ${{ secrets.app_id }}
+          client-id: ${{ secrets.app_client_id }}
           private-key: ${{ secrets.app_private_key }}
-          owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
           permission-contents: write
           permission-pull-requests: write
           permission-issues: write
@@ -174,10 +187,10 @@ jobs:
       - name: Sweep eligible Dependabot pull requests
         id: sweep
         env:
-          GH_TOKEN: ${{ inputs.dry_run && github.token || steps.app-token.outputs.token || secrets.merge_token }}
+          GH_TOKEN: ${{ github.token }}
           GITHUB_TOKEN: ${{ github.token }}
-          MERGE_TOKEN: ${{ steps.app-token.outputs.token || secrets.merge_token }}
-          MERGE_ACTOR: ${{ steps.app-token.outputs.app-slug != '' && format('{0}[bot]', steps.app-token.outputs.app-slug) || '' }}
+          MERGE_TOKEN: ${{ inputs.dry_run && '' || steps.app-token.outputs.token || secrets.merge_token }}
+          MERGE_ACTOR: ${{ inputs.dry_run && '' || (steps.app-token.outputs.app-slug != '' && format('{0}[bot]', steps.app-token.outputs.app-slug) || '') }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           TIER: ${{ inputs.tier }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}

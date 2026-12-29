@@ -91,7 +91,7 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
         raise ValidationError(f"{path} must declare optional workflow_call secret merge_token.")
     if merge_token.get("required") is True:
         raise ValidationError("merge_token must stay optional so dry-run callers can omit it.")
-    for secret_name in ("app_id", "app_private_key"):
+    for secret_name in ("app_client_id", "app_private_key"):
         secret = secrets.get(secret_name) or {}
         if not isinstance(secret, dict):
             raise ValidationError(f"{path} must declare optional workflow_call secret {secret_name}.")
@@ -159,6 +159,25 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
         )
     if "!inputs.dry_run && steps.app-creds.outputs.present" not in text:
         raise ValidationError(f"{path} must skip App token minting during dry-run.")
+    if "if: ${{ !inputs.dry_run }}" not in text:
+        raise ValidationError(f"{path} must skip App credential detection during dry-run.")
+    if "client-id:" not in text:
+        raise ValidationError(f"{path} must mint App tokens with the client-id input.")
+    if re.search(r"^\s*app-id:", text, re.MULTILINE):
+        raise ValidationError(f"{path} must not use the deprecated app-id input.")
+    mint_block = text.split("Mint a GitHub App installation token", 1)[-1].split(
+        "Sweep eligible Dependabot pull requests", 1
+    )[0]
+    if re.search(r"^\s*owner:", mint_block, re.MULTILINE) or re.search(
+        r"^\s*repositories:", mint_block, re.MULTILINE
+    ):
+        raise ValidationError(
+            f"{path} must leave owner and repositories unset so the minted token stays scoped to the caller repository."
+        )
+    if "inputs.dry_run && ''" not in text:
+        raise ValidationError(f"{path} must pass an empty MERGE_TOKEN during dry-run.")
+    if "GH_TOKEN: ${{ github.token }}" not in text:
+        raise ValidationError(f"{path} must use the workflow token for gh reads.")
 
 
 def validate_ci(path: Path, text: str) -> None:
