@@ -91,6 +91,12 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
         raise ValidationError(f"{path} must declare optional workflow_call secret merge_token.")
     if merge_token.get("required") is True:
         raise ValidationError("merge_token must stay optional so dry-run callers can omit it.")
+    for secret_name in ("app_id", "app_private_key"):
+        secret = secrets.get(secret_name) or {}
+        if not isinstance(secret, dict):
+            raise ValidationError(f"{path} must declare optional workflow_call secret {secret_name}.")
+        if secret.get("required") is True:
+            raise ValidationError(f"{secret_name} must stay optional so dry-run callers can omit it.")
     outputs = workflow_call.get("outputs") or {}
     merged_count = outputs.get("merged_count") or {}
     if not isinstance(merged_count, dict):
@@ -147,6 +153,12 @@ def validate_reusable(path: Path, data: dict, text: str) -> None:
         raise ValidationError(f"{path} must use secrets.merge_token for live merges.")
     if "MERGE_TOKEN:" not in text:
         raise ValidationError(f"{path} must pass MERGE_TOKEN into the sweep step.")
+    if "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e" not in text:
+        raise ValidationError(
+            f"{path} must mint GitHub App tokens with a SHA-pinned create-github-app-token action."
+        )
+    if "!inputs.dry_run && steps.app-creds.outputs.present" not in text:
+        raise ValidationError(f"{path} must skip App token minting during dry-run.")
 
 
 def validate_ci(path: Path, text: str) -> None:

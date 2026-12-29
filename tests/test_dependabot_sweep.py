@@ -31,6 +31,34 @@ def trusted_commit(sha: str = "abc123") -> dict:
     }
 
 
+MAIN_PARENT_SHA = "cccccccccccccccccccccccccccccccccccccccc"
+
+
+def update_merge_commit(
+    sha: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    author: str = "ddasal",
+    committer: str = "web-flow",
+    second_parent: str = MAIN_PARENT_SHA,
+    verified: bool = True,
+) -> dict:
+    return {
+        "sha": sha,
+        "author": {"login": author},
+        "committer": {"login": committer},
+        "parents": [
+            {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            {"sha": second_parent},
+        ],
+        "commit": {
+            "message": "Merge branch 'main' into dependabot/pip/requests",
+            "verification": {
+                "verified": verified,
+                "reason": "valid" if verified else "unsigned",
+            },
+        },
+    }
+
+
 def eligible_details(**overrides) -> dict:
     details = {
         "number": 12,
@@ -361,6 +389,7 @@ def live_config(**overrides) -> sweep.SweepConfig:
         "now": ct(2026, 12, 23, 14, 30),
         "merge_token": LIVE_MERGE_TOKEN,
         "github_token": WORKFLOW_GITHUB_TOKEN,
+        "merge_actor": "ddasal",
     }
     values.update(overrides)
     return sweep.SweepConfig(**values)
@@ -389,6 +418,12 @@ class FakeGitHubClient:
 
     def repo_default_branch(self) -> str:
         return "main"
+
+    def authenticated_login(self) -> str:
+        return "ddasal"
+
+    def commit_is_on_main(self, sha: str) -> bool:
+        return sha == MAIN_PARENT_SHA
 
     def open_dependabot_alerts(self) -> list:
         return []
@@ -1009,18 +1044,7 @@ class Item3BehindMainUpdateTests(unittest.TestCase):
             mergeStateStatus="BEHIND",
             commits=[
                 trusted_commit(),
-                {
-                    "sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-                    "author": {"login": "ddasal"},
-                    "committer": {"login": "web-flow"},
-                    "parents": [
-                        {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-                        {"sha": "cccccccccccccccccccccccccccccccccccccccc"},
-                    ],
-                    "commit": {
-                        "message": "Merge branch 'main' into dependabot/pip/requests"
-                    },
-                },
+                update_merge_commit(),
             ],
             headRefOid="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         )
@@ -1047,18 +1071,7 @@ class Item3BehindMainUpdateTests(unittest.TestCase):
             headRefOid=new_head,
             commits=[
                 trusted_commit(),
-                {
-                    "sha": new_head,
-                    "author": {"login": "ddasal"},
-                    "committer": {"login": "web-flow"},
-                    "parents": [
-                        {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-                        {"sha": "cccccccccccccccccccccccccccccccccccccccc"},
-                    ],
-                    "commit": {
-                        "message": "Merge branch 'main' into dependabot/pip/requests"
-                    },
-                },
+                update_merge_commit(sha=new_head),
             ],
         )
         client.checks = [
@@ -1084,7 +1097,11 @@ class Item3BehindMainUpdateTests(unittest.TestCase):
                 source="check-run",
             )
         ]
-        trusted, reason = sweep.commits_are_trusted(client.details["commits"])
+        trusted, reason = sweep.commits_are_trusted(
+            client.details["commits"],
+            merge_actor="ddasal",
+            commit_on_main=client.commit_is_on_main,
+        )
         self.assertTrue(trusted, reason)
         merged = sweep.run_sweep(live_config(), client)  # type: ignore[arg-type]
         self.assertEqual(merged.merged, [12])
@@ -1176,6 +1193,109 @@ class Item5DryRunDefaultTests(unittest.TestCase):
         )
         self.assertNotIn("gh workflow run", workflow)
         self.assertIn("inputs.dry_run && github.token", workflow)
+
+
+class ReviewFixMergeCommitTrustTests(unittest.TestCase):
+    def test_review_rejects_lookalike_merge_commit_from_other_author_or_non_main_parent(self) -> None:
+        client = FakeGitHubClient()
+        other_author = [
+            trusted_commit(),
+            update_merge_commit(author="someone-else"),
+        ]
+        trusted, reason = sweep.commits_are_trusted(
+            other_author,
+            merge_actor="ddasal",
+            commit_on_main=client.commit_is_on_main,
+        )
+        self.assertFalse(trusted)
+        self.assertIn("merge_token identity", reason)
+
+        foreign_parent = [
+            trusted_commit(),
+            update_merge_commit(second_parent="dddddddddddddddddddddddddddddddddddddddd"),
+        ]
+        trusted, reason = sweep.commits_are_trusted(
+            foreign_parent,
+            merge_actor="ddasal",
+            commit_on_main=client.commit_is_on_main,
+        )
+        self.assertFalse(trusted)
+        self.assertIn("second parent is on main", reason)
+
+        unverified = [
+            trusted_commit(),
+            update_merge_commit(verified=False),
+        ]
+        trusted, reason = sweep.commits_are_trusted(
+            unverified,
+            merge_actor="ddasal",
+            commit_on_main=client.commit_is_on_main,
+        )
+        self.assertFalse(trusted)
+
+        genuine = [trusted_commit(), update_merge_commit()]
+        trusted, reason = sweep.commits_are_trusted(
+            genuine,
+            merge_actor="ddasal",
+            commit_on_main=client.commit_is_on_main,
+        )
+        self.assertTrue(trusted, reason)
+
+
+class ReviewFixWaitOnlyWhenEligibleTests(unittest.TestCase):
+    def test_review_no_wait_when_nothing_is_eligible(self) -> None:
+        slept: list[float] = []
+        client = FakeGitHubClient()
+        client.details = eligible_details(isDraft=True)
+        outcome = sweep.run_sweep(
+            live_config(
+                now=ct(2026, 12, 23, 14, 55),
+                sleeper=lambda seconds: slept.append(seconds),
+            ),
+            client,  # type: ignore[arg-type]
+        )
+        self.assertEqual(slept, [])
+        self.assertEqual(outcome.merged, [])
+        self.assertEqual(client.merged, [])
+        self.assertEqual(client.updated, [])
+
+
+class ReviewFixGitHubAppMintTests(unittest.TestCase):
+    def test_review_reusable_workflow_mints_github_app_token_at_runtime(self) -> None:
+        workflow = (ROOT / ".github/workflows/dependabot-sweep-reusable.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e",
+            workflow,
+        )
+        self.assertIn("secrets.app_id", workflow)
+        self.assertIn("secrets.app_private_key", workflow)
+        self.assertIn("secrets.merge_token", workflow)
+        self.assertIn("!inputs.dry_run && steps.app-creds.outputs.present", workflow)
+        self.assertIn("fine-grained PAT", workflow)
+        data = validate_workflows.load_workflow(
+            ROOT / ".github/workflows/dependabot-sweep-reusable.yml"
+        )
+        secrets = ((validate_workflows.workflow_trigger(data).get("workflow_call") or {}).get("secrets")) or {}
+        self.assertIs(secrets["app_id"].get("required"), False)
+        self.assertIs(secrets["app_private_key"].get("required"), False)
+        self.assertIs(secrets["merge_token"].get("required"), False)
+
+        client = FakeGitHubClient()
+        dry = sweep.run_sweep(
+            sweep.SweepConfig(
+                repo="Dustin-Dasal/example",
+                tier="B",
+                required_checks=["CI"],
+                dry_run=True,
+                now=ct(2026, 12, 23, 14, 30),
+            ),
+            client,  # type: ignore[arg-type]
+        )
+        self.assertEqual(dry.would_merge, [12])
+        self.assertEqual(client.merged, [])
+        self.assertEqual(client.updated, [])
 
 
 if __name__ == "__main__":

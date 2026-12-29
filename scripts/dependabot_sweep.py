@@ -197,6 +197,7 @@ class SweepConfig:
     extra_sensitive_packages: str = ""
     merge_token: str = ""
     github_token: str = ""
+    merge_actor: str = ""
     now: datetime | None = None
     clock: Callable[[], datetime | None] | None = None
     sleeper: Callable[[float], None] | None = None
@@ -599,14 +600,61 @@ def commit_parent_count(commit: dict[str, Any]) -> int:
     return 0
 
 
-def is_base_update_merge_commit(commit: dict[str, Any]) -> bool:
+def commit_parent_sha(commit: dict[str, Any], index: int) -> str:
+    parents = commit.get("parents") or []
+    if not isinstance(parents, list) or index >= len(parents):
+        return ""
+    parent = parents[index]
+    if isinstance(parent, dict):
+        return str(parent.get("sha") or parent.get("oid") or "")
+    return str(parent or "")
+
+
+def commit_is_github_verified(commit: dict[str, Any]) -> bool:
+    nested = commit.get("commit") or {}
+    verification = nested.get("verification") or commit.get("verification") or {}
+    if not isinstance(verification, dict):
+        return False
+    return verification.get("verified") is True
+
+
+def looks_like_base_update_merge_commit(commit: dict[str, Any]) -> bool:
     if commit_parent_count(commit) != 2:
         return False
     first_line = commit_message(commit).splitlines()[0] if commit_message(commit) else ""
     return bool(UPDATE_BRANCH_MERGE_RE.match(first_line.strip()))
 
 
-def commits_are_trusted(commits: Sequence[dict[str, Any]]) -> tuple[bool, str]:
+def is_base_update_merge_commit(
+    commit: dict[str, Any],
+    merge_actor: str = "",
+    commit_on_main: Callable[[str], bool] | None = None,
+) -> bool:
+    if not looks_like_base_update_merge_commit(commit):
+        return False
+    actor = (merge_actor or "").strip()
+    if not actor:
+        return False
+    author = commit_login(commit, "author")
+    committer = commit_login(commit, "committer")
+    if author != actor or committer != "web-flow":
+        return False
+    if not commit_is_github_verified(commit):
+        return False
+    second_parent = commit_parent_sha(commit, 1)
+    if not second_parent or commit_on_main is None:
+        return False
+    try:
+        return bool(commit_on_main(second_parent))
+    except Exception:  # noqa: BLE001 - fail closed if main membership cannot be checked
+        return False
+
+
+def commits_are_trusted(
+    commits: Sequence[dict[str, Any]],
+    merge_actor: str = "",
+    commit_on_main: Callable[[str], bool] | None = None,
+) -> tuple[bool, str]:
     if not commits:
         return False, "The pull request commit list is empty."
     saw_dependabot_commit = False
@@ -614,8 +662,14 @@ def commits_are_trusted(commits: Sequence[dict[str, Any]]) -> tuple[bool, str]:
         sha = str(commit.get("sha") or commit.get("oid") or "unknown")
         author = commit_login(commit, "author")
         committer = commit_login(commit, "committer")
-        if is_base_update_merge_commit(commit):
-            continue
+        if looks_like_base_update_merge_commit(commit):
+            if is_base_update_merge_commit(commit, merge_actor, commit_on_main):
+                continue
+            return False, (
+                f"Commit {sha} looks like a main update merge, but it was not created by "
+                f"the merge_token identity {merge_actor or 'unknown'!r} with a GitHub-verified "
+                "web-flow commit whose second parent is on main."
+            )
         if author not in TRUSTED_COMMIT_AUTHORS or committer not in TRUSTED_COMMIT_COMMITTERS:
             return False, (
                 f"Commit {sha} is authored by {author or 'unknown'!r} and committed by "
@@ -799,11 +853,13 @@ def latest_commit_is_pending_base_update(
     checks: Sequence[CheckResult],
     head_sha: str,
     required_checks: Sequence[str],
+    merge_actor: str = "",
+    commit_on_main: Callable[[str], bool] | None = None,
 ) -> bool:
     if not commits:
         return False
     latest = commits[-1]
-    if not is_base_update_merge_commit(latest):
+    if not is_base_update_merge_commit(latest, merge_actor, commit_on_main):
         return False
     checks_ok, _reason = required_checks_are_green(required_checks, checks, head_sha)
     return not checks_ok
@@ -891,6 +947,26 @@ class GitHubClient:
     def repo_default_branch(self) -> str:
         data = self.api_json(f"repos/{self.repo}")
         return str(data.get("default_branch") or "")
+
+    def authenticated_login(self) -> str:
+        try:
+            data = self.api_json("user")
+        except Exception:  # noqa: BLE001 - installation tokens cannot call /user
+            return ""
+        if isinstance(data, dict):
+            return str(data.get("login") or "")
+        return ""
+
+    def commit_is_on_main(self, sha: str) -> bool:
+        if not sha:
+            return False
+        try:
+            data = self.api_json(f"repos/{self.repo}/compare/{sha}...main")
+        except Exception:  # noqa: BLE001 - fail closed if compare fails
+            return False
+        if not isinstance(data, dict):
+            return False
+        return str(data.get("status") or "") in {"ahead", "identical"}
 
     def list_open_prs(self) -> list[dict[str, Any]]:
         data = self.api_json(
@@ -1132,6 +1208,8 @@ def evaluate_pull_request(
     config: SweepConfig,
     default_branch: str,
     allow_behind: bool = False,
+    merge_actor: str = "",
+    commit_on_main: Callable[[str], bool] | None = None,
 ) -> tuple[bool, str, bool]:
     number = int(details["number"])
     author = ((details.get("author") or {}).get("login")) or ""
@@ -1141,7 +1219,11 @@ def evaluate_pull_request(
         return False, f"PR #{number} author is {author!r}, not dependabot[bot].", False
     if pull_request_is_cross_repository(details):
         return False, f"PR #{number} is a cross-repository or fork pull request.", False
-    commits_ok, commits_reason = commits_are_trusted(details.get("commits") or [])
+    commits_ok, commits_reason = commits_are_trusted(
+        details.get("commits") or [],
+        merge_actor=merge_actor or config.merge_actor,
+        commit_on_main=commit_on_main,
+    )
     if not commits_ok:
         return False, f"PR #{number} skipped: {commits_reason}", False
     base = str(details.get("baseRefName") or "")
@@ -1251,6 +1333,103 @@ def wait_for_merge_window(config: SweepConfig) -> tuple[bool, str]:
     return proceed, window_message
 
 
+def resolve_merge_actor(config: SweepConfig, client: GitHubClient) -> str:
+    actor = (config.merge_actor or "").strip()
+    if actor:
+        return actor
+    login = ""
+    if hasattr(client, "authenticated_login"):
+        login = str(client.authenticated_login() or "")
+    return login.strip()
+
+
+def inspect_open_dependabot_prs(
+    gh: GitHubClient,
+    config: SweepConfig,
+    default_branch: str,
+    alerts: Sequence[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    pull_requests = sorted(gh.list_open_prs(), key=lambda item: int(item["number"]))
+    inspected: list[dict[str, Any]] = []
+    commit_on_main = getattr(gh, "commit_is_on_main", None)
+    for summary in pull_requests:
+        number = int(summary["number"])
+        author = ((summary.get("author") or {}).get("login")) or ""
+        if summary.get("isDraft") or not is_dependabot_author(author):
+            continue
+        if str(summary.get("baseRefName") or "") != "main":
+            continue
+        details = gh.pr_details(number)
+        try:
+            files = gh.pr_files(number)
+        except Exception as exc:  # noqa: BLE001 - fail closed on file fetch errors
+            inspected.append(
+                {
+                    "number": number,
+                    "eligible": False,
+                    "reason": f"PR #{number} skipped: could not fetch changed files ({exc}).",
+                    "is_major": False,
+                    "behind": False,
+                    "head_sha": "",
+                    "details": details,
+                    "files": [],
+                    "checks": [],
+                }
+            )
+            continue
+        head_sha = str(details.get("headRefOid") or "")
+        checks = gh.checks_for_sha(head_sha) if head_sha else []
+        eligible, reason, is_major = evaluate_pull_request(
+            details,
+            files,
+            checks,
+            alerts,
+            config,
+            default_branch,
+            allow_behind=True,
+            merge_actor=config.merge_actor,
+            commit_on_main=commit_on_main,
+        )
+        behind = merge_state_is_behind(
+            str(details.get("mergeable") or ""),
+            str(details.get("mergeStateStatus") or ""),
+        )
+        inspected.append(
+            {
+                "number": number,
+                "eligible": eligible,
+                "reason": reason,
+                "is_major": is_major,
+                "behind": behind,
+                "head_sha": head_sha,
+                "details": details,
+                "files": files,
+                "checks": checks,
+            }
+        )
+    return inspected
+
+
+def candidate_needs_live_action(
+    item: dict[str, Any],
+    config: SweepConfig,
+    commit_on_main: Callable[[str], bool] | None = None,
+) -> bool:
+    if not item.get("eligible"):
+        return False
+    if item.get("behind"):
+        commits = (item.get("details") or {}).get("commits") or []
+        return not latest_commit_is_pending_base_update(
+            commits,
+            item.get("checks") or [],
+            str(item.get("head_sha") or ""),
+            config.required_checks,
+            merge_actor=config.merge_actor,
+            commit_on_main=commit_on_main,
+        )
+    return True
+
+
 def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepOutcome:
     outcome = SweepOutcome()
     if config.dry_run:
@@ -1261,11 +1440,6 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
         if token_problem:
             log(token_problem)
             outcome.exit_code = 1
-            write_github_output("merged_count", "0")
-            return outcome
-        proceed, window_message = wait_for_merge_window(config)
-        log(window_message)
-        if not proceed:
             write_github_output("merged_count", "0")
             return outcome
 
@@ -1291,28 +1465,60 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
         return outcome
 
     gh = client or GitHubClient(config.repo)
+    if not config.dry_run:
+        config.merge_actor = resolve_merge_actor(config, gh)
+        if not config.merge_actor:
+            log(
+                "Live merges need the merge_token identity so base-update commits "
+                "can be verified. Refusing to merge."
+            )
+            outcome.exit_code = 1
+            write_github_output("merged_count", "0")
+            return outcome
+
     default_branch = gh.repo_default_branch()
     alerts: list[dict[str, Any]] = []
     if config.tier.strip().upper() == "A":
         alerts = gh.open_dependabot_alerts()
         log(f"Loaded {len(alerts)} open Dependabot alert(s) for Tier A.")
 
-    pull_requests = sorted(gh.list_open_prs(), key=lambda item: int(item["number"]))
-    log(f"Found {len(pull_requests)} open pull request(s) in {config.repo}.")
+    if not config.dry_run:
+        proceed, window_message = time_window_decision(resolve_now(config), dry_run=False)
+        if not proceed:
+            wait_seconds = seconds_until_merge_window(resolve_now(config))
+            if wait_seconds is None:
+                log(window_message)
+                write_github_output("merged_count", "0")
+                return outcome
+            preview = inspect_open_dependabot_prs(gh, config, default_branch, alerts)
+            log(f"Found {len(preview)} Dependabot pull request(s) in {config.repo}.")
+            commit_on_main = getattr(gh, "commit_is_on_main", None)
+            if not any(
+                candidate_needs_live_action(item, config, commit_on_main) for item in preview
+            ):
+                log(
+                    window_message
+                    + " No eligible pull request to merge or update, so this run will not wait."
+                )
+                write_github_output("merged_count", "0")
+                return outcome
+            proceed, window_message = wait_for_merge_window(config)
+            log(window_message)
+            if not proceed:
+                write_github_output("merged_count", "0")
+                return outcome
+
+    pull_requests = inspect_open_dependabot_prs(gh, config, default_branch, alerts)
+    log(f"Found {len(pull_requests)} Dependabot pull request(s) in {config.repo}.")
 
     merges_done = 0
     updated_this_run: set[int] = set()
-    for summary in pull_requests:
+    commit_on_main = getattr(gh, "commit_is_on_main", None)
+    for item in pull_requests:
         if merges_done >= config.max_merges:
             log(f"Reached max_merges={config.max_merges}. Stopping.")
             break
-        number = int(summary["number"])
-        author = ((summary.get("author") or {}).get("login")) or ""
-        if summary.get("isDraft") or not is_dependabot_author(author):
-            continue
-        if str(summary.get("baseRefName") or "") != "main":
-            continue
-
+        number = int(item["number"])
         details = gh.pr_details(number)
         try:
             files = gh.pr_files(number)
@@ -1322,9 +1528,23 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
             outcome.skipped.append((number, reason))
             continue
         head_sha = str(details.get("headRefOid") or "")
+        previous_head = str(item.get("head_sha") or "")
+        if previous_head and head_sha and previous_head != head_sha:
+            log(
+                f"PR #{number} head moved from {previous_head} to {head_sha} "
+                "after the first eligibility check. Re-evaluating the new head."
+            )
         checks = gh.checks_for_sha(head_sha) if head_sha else []
         eligible, reason, is_major = evaluate_pull_request(
-            details, files, checks, alerts, config, default_branch, allow_behind=True
+            details,
+            files,
+            checks,
+            alerts,
+            config,
+            default_branch,
+            allow_behind=True,
+            merge_actor=config.merge_actor,
+            commit_on_main=commit_on_main,
         )
         if is_major and not config.dry_run:
             gh.add_major_label(number)
@@ -1351,7 +1571,12 @@ def run_sweep(config: SweepConfig, client: GitHubClient | None = None) -> SweepO
                 outcome.skipped.append((number, reason))
                 continue
             if latest_commit_is_pending_base_update(
-                commits, checks, head_sha, config.required_checks
+                commits,
+                checks,
+                head_sha,
+                config.required_checks,
+                merge_actor=config.merge_actor,
+                commit_on_main=commit_on_main,
             ):
                 reason = (
                     f"PR #{number} already has a main update on {head_sha} and CI "
@@ -1464,6 +1689,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         extra_sensitive_packages=args.extra_sensitive_packages,
         merge_token=os.environ.get("MERGE_TOKEN", ""),
         github_token=os.environ.get("GITHUB_TOKEN", "") or os.environ.get("GH_TOKEN", ""),
+        merge_actor=os.environ.get("MERGE_ACTOR", ""),
     )
     try:
         outcome = run_sweep(config)

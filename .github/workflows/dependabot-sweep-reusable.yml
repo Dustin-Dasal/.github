@@ -16,13 +16,18 @@
 #         statuses: read
 #         vulnerability-alerts: read
 #       secrets:
+#         app_id: ${{ secrets.DEPENDABOT_SWEEP_APP_ID }}
+#         app_private_key: ${{ secrets.DEPENDABOT_SWEEP_APP_PRIVATE_KEY }}
 #         merge_token: ${{ secrets.DEPENDABOT_SWEEP_TOKEN }}
 #
 # Required inputs: tier, required_checks.
 # Optional inputs: max_merges, dry_run, block_major_version_bump_to,
 # extra_sensitive_packages.
-# Optional secret: merge_token. Live merges refuse to run without it.
-# dry_run defaults to true, so an omitted input cannot enable live merges.
+# Optional secrets: app_id and app_private_key, or merge_token as a
+# fine-grained PAT. Live merges refuse to run without one of those.
+# A GitHub App installation token is minted at run time and is never stored
+# as a static secret. dry_run defaults to true, so an omitted input cannot
+# enable live merges. Dry-run does not mint an App token.
 # Output: merged_count (from jobs.sweep.outputs.merged_count).
 # Callers that want a post-sweep deploy can add a local job with needs: sweep
 # and the actions write permission. This reusable workflow does not request it.
@@ -30,8 +35,9 @@
 # Tier A merges only non-major updates that fix open Dependabot alerts.
 # Tier B also allows non-major minor and patch updates. Semver-major updates
 # are never merged. The job stays inside the America/Chicago window unless
-# dry_run is true. A live run that starts late may wait up to 35 minutes for
-# the existing :20-:50 window. It never waits into 11 PM-6 AM CT.
+# dry_run is true. A live run that starts late evaluates first and waits up
+# to 35 minutes for the existing :20-:50 window only when a pull request is
+# eligible to merge or update. It never waits into 11 PM-6 AM CT.
 
 name: Dependabot sweep
 
@@ -68,7 +74,13 @@ on:
         default: ""
     secrets:
       merge_token:
-        description: GitHub App or PAT token used for live merges and branch updates so push CI can run.
+        description: Optional fine-grained PAT used for live merges when App credentials are not provided.
+        required: false
+      app_id:
+        description: Optional GitHub App ID used to mint a short-lived installation token at run time.
+        required: false
+      app_private_key:
+        description: Optional GitHub App private key used to mint a short-lived installation token at run time.
         required: false
     outputs:
       merged_count:
@@ -130,12 +142,42 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Detect GitHub App credentials for live merges
+        id: app-creds
+        env:
+          APP_ID: ${{ secrets.app_id }}
+          APP_PRIVATE_KEY: ${{ secrets.app_private_key }}
+        run: |
+          set -euo pipefail
+          if [ -n "${APP_ID}" ] && [ -n "${APP_PRIVATE_KEY}" ]; then
+            echo "present=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "present=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Mint a GitHub App installation token for live merges
+        id: app-token
+        if: ${{ !inputs.dry_run && steps.app-creds.outputs.present == 'true' }}
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ secrets.app_id }}
+          private-key: ${{ secrets.app_private_key }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+          permission-checks: read
+          permission-statuses: read
+          permission-vulnerability-alerts: read
+
       - name: Sweep eligible Dependabot pull requests
         id: sweep
         env:
-          GH_TOKEN: ${{ inputs.dry_run && github.token || secrets.merge_token }}
+          GH_TOKEN: ${{ inputs.dry_run && github.token || steps.app-token.outputs.token || secrets.merge_token }}
           GITHUB_TOKEN: ${{ github.token }}
-          MERGE_TOKEN: ${{ secrets.merge_token }}
+          MERGE_TOKEN: ${{ steps.app-token.outputs.token || secrets.merge_token }}
+          MERGE_ACTOR: ${{ steps.app-token.outputs.app-slug != '' && format('{0}[bot]', steps.app-token.outputs.app-slug) || '' }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           TIER: ${{ inputs.tier }}
           REQUIRED_CHECKS: ${{ inputs.required_checks }}
